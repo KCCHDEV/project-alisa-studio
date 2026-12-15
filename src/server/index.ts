@@ -1,6 +1,12 @@
 import { discoverSkills } from '../core/skills';
 import { ScheduleStore } from './schedules';
 import { gitOverview, listPullRequests, getFileDiff, discardFileChanges } from './git';
+import { FileConflictError, MAX_VIEW_BYTES, readCheckoutFile, readCheckoutImage, searchCheckout, writeCheckoutFile } from './checkout-files';
+import { baseBranch, createPullRequest, draftPullRequest, failingChecksPrompt, pullRequestStatus, safeExternalUrl, type PullRequestStatus } from './pull-requests';
+
+/** `gh pr view` is slow and rate-limited: each worktree's answer is kept a little while. */
+const PR_STATUS_TTL_MS = 20_000;
+const prStatusCache = new Map<string, { at: number; status: PullRequestStatus }>();
 import { z } from 'zod';
 import { SessionStore, type SavedRun } from './sessions';
 import { resolveWorkspacePath } from '../core/workspace';
@@ -12,21 +18,22 @@ import { spawn } from 'child_process';
 import { Agent } from '../core/agent.ts';
 import { SwarmRunner } from '../core/swarm.ts';
 import { TaskSupervisor } from '../core/supervisor.ts';
-import { LLMClient, type LLMConfig } from '../llm/client.ts';
+import { LLMClient, resetModelFallbacks, type LLMConfig } from '../llm/client.ts';
 import type { AgentEvent, AgentMode, AgentStatus, Goal, SwarmAgent } from '../core/types.ts';
 import { getTxManager, writeFileTool } from '../tools/file-ops.ts';
 import { terminalTool } from '../tools/terminal.ts';
 import { AtomicJsonStore } from './config-store.ts';
-import { TerminalSessionManager, type TerminalTarget } from './terminal-sessions.ts';
 import { detectCapabilities } from '../core/capabilities.ts';
 import { OrchestratorRegistry, type RunStatus } from './orchestrator.ts';
 import { WorktreeRegistry } from './worktrees.ts';
-import { commitWorktree, mergeBranch, runGit, worktreeFileDiffs } from './worktree-git.ts';
+import { abortWorktreeUpdate, commitWorktree, conflictedFiles, currentBranch, isWorktreeClean, mergeBranch, mergeInProgress, previewMerge, runGit, updateWorktreeFromBase, worktreeFileDiffs } from './worktree-git.ts';
 import { CliAgentRunner } from './cli-agent-sessions.ts';
 import { detectCliAgents, requireCliAgent } from '../core/cli-agents.ts';
 import { AnnotationStore, formatAnnotationsForAgent } from './annotations.ts';
 import { CoordinatorService } from './coordinator-service.ts';
 import { runSuperAgent } from '../core/super-agent.ts';
+import { IntegrationsReader, routedOpenCodeModel, runtimeExecPlan } from './integrations.ts';
+import { checkProvider, detectOmniRoute, migrateOmniRoutePreset, OMNIROUTE_DEFAULT_URL, testTarget } from './provider-check.ts';
 
 const PORT = Number(process.env.PORT || 3101);
 const RUNTIME_DIR = process.env.ALISA_CONFIG_DIR || process.cwd();
@@ -37,6 +44,25 @@ export interface ProviderProfile {
   apiKey: string;
   model: string;
   isPreset?: boolean;
+  /** Tried in order when the chosen model keeps failing (quota, rate limit, provider error). */
+  fallbackModels?: string[];
+}
+
+const MAX_FALLBACK_MODELS = 6;
+
+/** Model ids for a fallback list: trimmed, unique, not the main model. */
+function cleanFallbackModels(value: unknown, mainModel: string): string[] {
+  if (!Array.isArray(value)) throw new Error('Fallback models must be a list');
+  const list: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') throw new Error('Fallback models must be text');
+    const id = item.trim();
+    if (!id || id === mainModel || list.includes(id)) continue;
+    if (id.length > 240 || /[\u0000-\u001f]/.test(id)) throw new Error(`Not a model id: ${id.slice(0, 40)}`);
+    list.push(id);
+  }
+  if (list.length > MAX_FALLBACK_MODELS) throw new Error(`At most ${MAX_FALLBACK_MODELS} fallback models`);
+  return list;
 }
 
 interface AppConfig extends LLMConfig {
@@ -199,7 +225,8 @@ const DEFAULT_PROVIDERS: ProviderProfile[] = [
   {
     id: 'omniroute',
     name: 'OmniRoute',
-    baseURL: hermesFallback?.baseURL || process.env.OMNIROUTE_BASE_URL || 'http://127.0.0.1:10009/v1',
+    // OmniRoute's own default (docs/reference/CLI-TOOLS.md).
+    baseURL: hermesFallback?.baseURL || process.env.OMNIROUTE_BASE_URL || OMNIROUTE_DEFAULT_URL,
     apiKey: hermesFallback?.apiKey || process.env.OMNIROUTE_API_KEY || '',
     model: hermesFallback?.model || 'auto/best-coding',
     isPreset: true,
@@ -272,6 +299,7 @@ function persistConfig(
 
 const loadedConfig = configStore.read();
 const configFileToRead = loadedConfig.source;
+let migratedOmniRoute = false;
 if (configFileToRead && loadedConfig.value) {
   try {
     const saved = loadedConfig.value;
@@ -288,6 +316,8 @@ if (configFileToRead && loadedConfig.value) {
           found.apiKey = def.apiKey;
         }
       }
+      // Written to disk at once: the Rust core reads the profile from the file.
+      migratedOmniRoute = migrateOmniRoutePreset(currentConfig.providers, DEFAULT_PROVIDERS[0].baseURL);
     }
     if (saved.baseURL && !saved.activeProviderId) {
       // Legacy config or test provided explicit baseURL/apiKey
@@ -334,6 +364,9 @@ if (configFileToRead && loadedConfig.value) {
     if (loadedConfig.repaired) {
       persistConfig(currentConfig, { repair: true });
       console.warn(`[Alisa Studio] Restored settings from ${path.basename(configFileToRead)} and rewrote ${path.basename(CONFIG_FILE)}.`);
+    } else if (migratedOmniRoute) {
+      persistConfig(currentConfig);
+      console.warn(`[Alisa Studio] Moved the OmniRoute preset to ${DEFAULT_PROVIDERS[0].baseURL} (OmniRoute's default port).`);
     }
   } catch (error) {
     console.error('[Alisa Studio] Failed to normalize saved settings:', error);
@@ -371,6 +404,7 @@ function getPublicConfig(config: AppConfig) {
       isPreset: Boolean(p.isPreset),
       hasKey: Boolean(p.apiKey),
       apiKeyMasked: maskKey(p.apiKey),
+      fallbackModels: p.fallbackModels ?? [],
     })),
   };
 }
@@ -418,13 +452,28 @@ function pickFolderNative(): Promise<string | null> {
 }
 
 const sessions = new SessionStore(ALISA_SESSIONS_DIR);
+/** Per-project Claude Code routing and runtimes published by the Rust core. */
+const integrations = new IntegrationsReader(RUNTIME_DIR);
+
+/** The active provider's fallback list for a run that uses `model`. */
+function fallbackModelsFor(model: string): string[] {
+  const active = currentConfig.providers.find(provider => provider.id === currentConfig.activeProviderId);
+  return (active?.fallbackModels ?? []).filter(id => id !== model);
+}
+
+/** A provider profile's key, for an agent process routed through it (never sent to the UI). */
+function providerKey(providerId: string): string | undefined {
+  return currentConfig.providers.find(provider => provider.id === providerId)?.apiKey;
+}
+
+/** Run agent commands in the project's sandbox/WSL when the project asks for it. */
+function execWrapperFor(workspace: string) {
+  const runtime = integrations.project(workspace)?.runtime;
+  if (!runtime || runtime.kind === 'local' || !runtime.agentCommands) return undefined;
+  return (command: string, hostDir: string) => runtimeExecPlan(workspace, integrations.project(workspace)?.runtime, hostDir, command);
+}
 type SessionSavedEvent = { type: 'session_saved'; sessionId: string; status: AgentStatus; detail?: string; durationMs: number; completedAt: number; swarm?: boolean; agents?: SwarmAgent[] };
 type TaskStateEvent = { type: 'task_state'; sessionId: string; status: AgentStatus; detail?: string; model: string; mode: AgentMode; startedAt: number; swarm?: boolean; yolo?: boolean; contextWindow?: number; runId?: string };
-type TerminalServerEvent =
-  | { type: 'terminal_started'; id: string; kind: 'local' | 'ssh'; cwd?: string; host?: string; username?: string; port?: number; startedAt: number }
-  | { type: 'terminal_output'; sessionId: string; data: string; stream: 'stdout' | 'stderr' }
-  | { type: 'terminal_exit'; sessionId: string; code: number | null; signal: NodeJS.Signals | null; reason?: string }
-  | { type: 'terminal_error'; sessionId: string; message: string };
 const activeTaskStates = new Map<string, { workspace: string; state: TaskStateEvent }>();
 const schedules = new ScheduleStore(path.join(RUNTIME_DIR, '.alisa-schedules.json'));
 const scheduler = setInterval(() => {
@@ -432,7 +481,7 @@ const scheduler = setInterval(() => {
     const workspace = schedule.workspace;
     if (!fs.existsSync(workspace)) throw new Error('Scheduled workspace no longer exists');
     const session = sessions.create(workspace);
-    const agent = new Agent({ cwd: workspace, mode: 'ask', maxIterations: 10, llm: new LLMClient({ ...currentConfig }), onEvent(event) {
+    const agent = new Agent({ cwd: workspace, mode: 'ask', maxIterations: 10, llm: new LLMClient({ ...currentConfig, fallbackModels: fallbackModelsFor(currentConfig.model) }), onEvent(event) {
       if (event.type === 'message_added') { session.messages.push(event.message); sessions.save(session); }
     }});
     try {
@@ -560,55 +609,34 @@ const server = http.createServer(async (req, res) => {
     });
     req.on('end', async () => {
       try {
-        let testBaseURL = currentConfig.baseURL;
-        let testApiKey = currentConfig.apiKey;
-        let testModel = currentConfig.model;
-        if (body) {
-          try {
-            const parsed = JSON.parse(body);
-            if (parsed.baseURL) testBaseURL = parsed.baseURL.trim();
-            if (parsed.apiKey !== undefined && parsed.apiKey !== '') testApiKey = parsed.apiKey.trim();
-            if (parsed.model) testModel = parsed.model.trim();
-          } catch {}
-        }
-        const baseURL = testBaseURL.replace(/\/+$/, '');
-        const headers = testApiKey ? { Authorization: `Bearer ${testApiKey}` } : undefined;
-        const response = await fetch(`${baseURL}/models`, {
-          headers,
-          signal: AbortSignal.timeout(15000),
-          redirect: 'error'
-        });
-        let modelIds: string[] = [];
-        let discoveryMessage = 'Model discovery succeeded.';
-        if (response.ok) {
-          modelIds = normalizeProviderModels(await response.json() as unknown).map(model => model.id);
-        } else if (response.status === 404 || response.status === 405) {
-          // Some OpenAI-compatible gateways omit /models. A tiny chat request still
-          // verifies that the endpoint and credentials can actually serve a model.
-          const chatResponse = await fetch(`${baseURL}/chat/completions`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...(headers || {}) },
-            body: JSON.stringify({ model: testModel, messages: [{ role: 'user', content: 'Respond with OK.' }], max_tokens: 4, stream: false }),
-            signal: AbortSignal.timeout(15000),
-            redirect: 'error',
-          });
-          if (!chatResponse.ok) throw new Error(`Provider returned HTTP ${chatResponse.status}. Check the URL, API key, and model.`);
-          discoveryMessage = 'Connected successfully. This provider does not expose model discovery; the configured model responded.';
-        } else {
-          throw new Error(`Provider returned HTTP ${response.status}. Check the URL and API key.`);
-        }
+        // Test what is typed in the form. An empty key field means the saved
+        // key, but only of the profile being edited and only for its own server.
+        const parsed = body ? JSON.parse(body) : {};
+        const target = testTarget(parsed && typeof parsed === 'object' ? parsed : {}, currentConfig.providers, currentConfig.activeProviderId);
+        const check = await checkProvider(target);
+        // The model menu fetches the list again, with context sizes.
+        if (target.profile) invalidateProviderModels(target.profile.id);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          models: modelIds,
-          message: response.ok
-            ? `Connected successfully (${modelIds.length} models found). ${discoveryMessage}`
-            : discoveryMessage,
-        }));
+        res.end(JSON.stringify(check));
       } catch (err: any) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: err.message }));
       }
     });
+    return;
+  }
+
+  // Find a running OmniRoute on this computer (its default port first).
+  if (url.pathname === '/api/providers/detect' && req.method === 'GET') {
+    try {
+      const omniroute = currentConfig.providers.find(provider => provider.id === 'omniroute');
+      const found = await detectOmniRoute(undefined, omniroute?.apiKey || '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ found, defaultURL: OMNIROUTE_DEFAULT_URL }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
     return;
   }
 
@@ -634,6 +662,8 @@ const server = http.createServer(async (req, res) => {
         persistConfig(nextConfig);
         currentConfig = nextConfig;
         invalidateProviderModels();
+        // A model the user picks is tried again, even if it was just failing.
+        resetModelFallbacks();
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: true, config: getPublicConfig(currentConfig) }));
       } catch (err: any) {
@@ -663,6 +693,7 @@ const server = http.createServer(async (req, res) => {
 
         const nextApiKey = apiKey !== undefined && apiKey !== '' ? apiKey.trim() : (existing?.apiKey || '');
         const nextModel = (model || existing?.model || 'auto/best-coding').trim();
+        const nextFallbacks = data.fallbackModels === undefined ? (existing?.fallbackModels ?? []) : cleanFallbackModels(data.fallbackModels, nextModel);
 
         const updatedProfile: ProviderProfile = {
           id: providerId,
@@ -671,6 +702,7 @@ const server = http.createServer(async (req, res) => {
           apiKey: nextApiKey,
           model: nextModel,
           isPreset: existing?.isPreset || false,
+          ...(nextFallbacks.length ? { fallbackModels: nextFallbacks } : {}),
         };
 
         if (existingIdx >= 0) {
@@ -689,6 +721,7 @@ const server = http.createServer(async (req, res) => {
         persistConfig(nextConfig);
         currentConfig = nextConfig;
         invalidateProviderModels(providerId);
+        resetModelFallbacks();
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: true, config: getPublicConfig(currentConfig) }));
       } catch (err: any) {
@@ -874,11 +907,13 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/files/reveal' && req.method === 'POST') {
     let body = '';
     req.on('data', chunk => body += chunk);
-    req.on('end', () => {
+    req.on('end', async () => {
       try {
         const data = JSON.parse(body);
         const rel = typeof data.path === 'string' ? data.path.trim() : '';
-        const target = rel ? resolveWorkspacePath(currentConfig.workspaceDir, rel) : resolveWorkspacePath(currentConfig.workspaceDir, '.');
+        // A worktree id reveals inside that checkout instead of the project folder.
+        const root = await checkoutRoot(typeof data.worktreeId === 'string' ? data.worktreeId : undefined);
+        const target = resolveWorkspacePath(root, rel || '.');
         if (fs.existsSync(target)) {
           if (process.platform === 'win32') {
             const isDir = fs.statSync(target).isDirectory();
@@ -908,7 +943,7 @@ const server = http.createServer(async (req, res) => {
         ? (await worktrees.resolvePath(currentConfig.workspaceDir, worktreeId)).meta.path
         : currentConfig.workspaceDir;
       const tree = getFileTree(rootDir, rootDir);
-      const statuses = worktreeId ? await gitStatusMap(rootDir) : new Map<string, string>();
+      const statuses = await gitStatusMap(rootDir);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ files: tree, workspaceDir: rootDir, statuses: Object.fromEntries(statuses) }));
     } catch (err: any) {
@@ -918,10 +953,77 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // One checkout's files for the workspace explorer: view, quick edit, search.
+  if (url.pathname === '/api/checkout/file' && req.method === 'GET') {
+    try {
+      const root = await checkoutRoot(url.searchParams.get('worktreeId'));
+      const file = readCheckoutFile(root, url.searchParams.get('path') ?? '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(file));
+    } catch (err: any) {
+      res.writeHead(err?.message?.includes('outside') ? 403 : 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Unable to read the file' }));
+    }
+    return;
+  }
+  if (url.pathname === '/api/checkout/image' && req.method === 'GET') {
+    try {
+      const root = await checkoutRoot(url.searchParams.get('worktreeId'));
+      const image = readCheckoutImage(root, url.searchParams.get('path') ?? '');
+      // Shown through a blob URL; an SVG never runs as a page from here.
+      res.writeHead(200, { 'Content-Type': image.mime, 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'", 'Cache-Control': 'no-store' });
+      res.end(image.bytes);
+    } catch (err: any) {
+      res.writeHead(err?.message?.includes('outside') ? 403 : 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Unable to read the image' }));
+    }
+    return;
+  }
+  if (url.pathname === '/api/checkout/file' && req.method === 'POST') {
+    try {
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > MAX_VIEW_BYTES * 2) throw new Error('The file is too large to save from here'); }
+      const data = z.object({
+        worktreeId: z.string().trim().min(1).max(120).optional(),
+        path: z.string().trim().min(1).max(1024),
+        content: z.string(),
+        baseHash: z.string().trim().max(64).optional(),
+      }).parse(JSON.parse(body));
+      const root = await checkoutRoot(data.worktreeId);
+      const saved = writeCheckoutFile(root, data.path, data.content, data.baseHash);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(saved));
+    } catch (err: any) {
+      const status = err instanceof FileConflictError ? 409 : err?.message?.includes('outside') ? 403 : 400;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Unable to save the file', conflict: err instanceof FileConflictError }));
+    }
+    return;
+  }
+  if (url.pathname === '/api/checkout/search' && req.method === 'GET') {
+    try {
+      const root = await checkoutRoot(url.searchParams.get('worktreeId'));
+      const result = await searchCheckout(root, url.searchParams.get('q') ?? '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Unable to search' }));
+    }
+    return;
+  }
+
   if (url.pathname === '/api/skills' && req.method === 'GET') {
-    const skills = discoverSkills(currentConfig.workspaceDir).map(({ content, ...entry }) => entry);
+    const skills = discoverSkills(currentConfig.workspaceDir, integrations.pluginSkills(currentConfig.workspaceDir)).map(({ content, ...entry }) => entry);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ skills }));
+    return;
+  }
+
+  if (url.pathname === '/api/integrations' && req.method === 'GET') {
+    // Public summary only: routing mode, model and runtime, never tokens or keys.
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(integrations.summary(currentConfig.workspaceDir)));
     return;
   }
 
@@ -1282,16 +1384,140 @@ const server = http.createServer(async (req, res) => {
       const data = z.object({
         id: z.string().trim().min(1).max(120),
         message: z.string().trim().max(4000).optional(),
+        strategy: z.enum(['merge', 'squash', 'rebase']).optional(),
       }).parse(JSON.parse(body));
       const { meta } = await worktrees.resolvePath(currentConfig.workspaceDir, data.id);
       const info = await worktrees.repoInfo(currentConfig.workspaceDir);
       if (!info.repoRoot) throw new Error('Git worktrees are not available for this workspace');
-      const result = await mergeBranch({ repoRoot: info.repoRoot, mainWorktreePath: info.repoRoot, branch: meta.branch, message: data.message });
+      const result = await mergeBranch({ repoRoot: info.repoRoot, mainWorktreePath: info.repoRoot, branch: meta.branch, message: data.message, strategy: data.strategy, worktreePath: meta.path });
+      if (result.merged) await worktrees.update(meta.id, {});
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ...result, worktreeId: meta.id, branch: meta.branch }));
     } catch (err: any) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message || 'Unable to merge worktree' }));
+    }
+    return;
+  }
+  if (url.pathname === '/api/worktrees/merge-preview' && req.method === 'GET') {
+    try {
+      const id = url.searchParams.get('id');
+      if (!id) throw new Error('Worktree id is required');
+      const { meta } = await worktrees.resolvePath(currentConfig.workspaceDir, id);
+      const info = await worktrees.repoInfo(currentConfig.workspaceDir);
+      if (!info.repoRoot) throw new Error('Git worktrees are not available for this workspace');
+      const preview = await previewMerge({ repoRoot: info.repoRoot, mainWorktreePath: info.repoRoot, branch: meta.branch });
+      const [mainClean, worktreeClean, merging] = await Promise.all([
+        isWorktreeClean(info.repoRoot).catch(() => false),
+        isWorktreeClean(meta.path).catch(() => false),
+        mergeInProgress(meta.path).catch(() => false),
+      ]);
+      const unresolved = merging ? await conflictedFiles(meta.path).catch(() => [] as string[]) : [];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ...preview, mainClean, worktreeClean, merging, unresolved, worktreeId: meta.id, branch: meta.branch }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Unable to check the merge' }));
+    }
+    return;
+  }
+  if (url.pathname === '/api/worktrees/update' && req.method === 'POST') {
+    try {
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 8000) throw new Error('Update request is too large'); }
+      const data = z.object({ id: z.string().trim().min(1).max(120), abort: z.boolean().optional() }).parse(JSON.parse(body));
+      const { meta } = await worktrees.resolvePath(currentConfig.workspaceDir, data.id);
+      const info = await worktrees.repoInfo(currentConfig.workspaceDir);
+      if (!info.repoRoot) throw new Error('Git worktrees are not available for this workspace');
+      let result;
+      if (data.abort) {
+        await abortWorktreeUpdate(meta.path);
+        result = { updated: false, conflicted: false, alreadyUpToDate: false, conflicts: [], message: 'Update aborted; the worktree is back where it was' };
+      } else {
+        const target = await currentBranch(info.repoRoot);
+        if (!target) throw new Error('Check out a branch in the main workspace first');
+        result = await updateWorktreeFromBase({ worktreePath: meta.path, target });
+      }
+      await worktrees.update(meta.id, {});
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ...result, worktreeId: meta.id, branch: meta.branch }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Unable to update the worktree' }));
+    }
+    return;
+  }
+  // Pull requests per worktree branch, through the user's own `gh`.
+  if (url.pathname === '/api/worktrees/pr' && req.method === 'GET') {
+    try {
+      const id = url.searchParams.get('id');
+      if (!id) throw new Error('Worktree id is required');
+      const { meta } = await worktrees.resolvePath(currentConfig.workspaceDir, id);
+      const cached = prStatusCache.get(meta.id);
+      const fresh = url.searchParams.get('fresh') === '1';
+      const status = !fresh && cached && Date.now() - cached.at < PR_STATUS_TTL_MS
+        ? cached.status
+        : await pullRequestStatus(meta.path, meta.branch);
+      prStatusCache.set(meta.id, { at: Date.now(), status });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ worktreeId: meta.id, branch: meta.branch, ...status, ...(status.available && status.pr ? { fixPrompt: status.pr.summary.failed ? failingChecksPrompt(status.pr) : undefined } : {}) }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Unable to read the pull request' }));
+    }
+    return;
+  }
+  if (url.pathname === '/api/worktrees/pr-draft' && req.method === 'GET') {
+    try {
+      const id = url.searchParams.get('id');
+      if (!id) throw new Error('Worktree id is required');
+      const { meta } = await worktrees.resolvePath(currentConfig.workspaceDir, id);
+      const draft = await draftPullRequest(meta.path, meta.title, meta.baseRef);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ...draft, branch: meta.branch, base: baseBranch(meta.baseRef) ?? null }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Unable to draft the pull request' }));
+    }
+    return;
+  }
+  if (url.pathname === '/api/worktrees/pr' && req.method === 'POST') {
+    try {
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 128000) throw new Error('Pull request is too large'); }
+      const data = z.object({
+        id: z.string().trim().min(1).max(120),
+        title: z.string().trim().min(1).max(256),
+        body: z.string().max(60000).default(''),
+        draft: z.boolean().optional(),
+      }).parse(JSON.parse(body));
+      const { meta } = await worktrees.resolvePath(currentConfig.workspaceDir, data.id);
+      const created = await createPullRequest({ cwd: meta.path, branch: meta.branch, baseRef: meta.baseRef, title: data.title, body: data.body, draft: data.draft });
+      prStatusCache.delete(meta.id);
+      await worktrees.update(meta.id, {});
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(created));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Unable to create the pull request' }));
+    }
+    return;
+  }
+  if (url.pathname === '/api/open-url' && req.method === 'POST') {
+    try {
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 4000) throw new Error('URL is too long'); }
+      const target = safeExternalUrl(JSON.parse(body)?.url);
+      if (!target) throw new Error('Only https links open in the browser');
+      // Handed to the system's URL handler as one argument, never through a shell.
+      const [command, args] = process.platform === 'win32' ? ['rundll32.exe', ['url.dll,FileProtocolHandler', target]]
+        : process.platform === 'darwin' ? ['open', [target]] : ['xdg-open', [target]];
+      spawn(command, args as string[], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ opened: true }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Unable to open the link' }));
     }
     return;
   }
@@ -1556,6 +1782,13 @@ function getFileTree(dir: string, base: string, depth = 0): any[] {
   }
 }
 
+/** The folder of a checkout: the project, or a worktree validated against `git worktree list`. */
+async function checkoutRoot(worktreeId: string | null | undefined): Promise<string> {
+  const id = worktreeId?.trim();
+  if (!id) return currentConfig.workspaceDir;
+  return (await worktrees.resolvePath(currentConfig.workspaceDir, id)).meta.path;
+}
+
 function isPathInsideWorkspace(filePath: string, workspaceDir: string): boolean {
   try { resolveWorkspacePath(workspaceDir, filePath); return true; } catch { return false; }
 }
@@ -1582,7 +1815,7 @@ const orchestrator = new OrchestratorRegistry({
 });
 
 /** Git worktrees owned by the orchestrator, one per parallel agent. */
-const worktrees = new WorktreeRegistry({ runtimeDir: RUNTIME_DIR });
+const worktrees = new WorktreeRegistry({ runtimeDir: RUNTIME_DIR, copyFilesFor: workspace => integrations.copyFiles(workspace) });
 
 /** Reviewer comments pinned to diff lines. */
 const annotationsStore = new AnnotationStore(RUNTIME_DIR);
@@ -1751,12 +1984,15 @@ async function executeSessionTask(params: SessionTaskParams): Promise<{ status: 
             prompt: currentPrompt,
             history: [...session.messages],
             skillNames: skills,
-            llmConfig: { ...currentConfig, model, maxRetries: effectiveRetries },
+            llmConfig: { ...currentConfig, model, fallbackModels: fallbackModelsFor(model), maxRetries: effectiveRetries },
             contextWindow,
             autoApprove: useYolo,
             maxRetries: effectiveRetries,
             goal: session.goal,
             requestApproval,
+            execWrapper: execWrapperFor(workspace),
+            pluginSkills: integrations.pluginSkills(workspace),
+            alwaysOnRules: integrations.alwaysOnRules(workspace),
             onEvent: handleAgentEvent,
             onGoalUpdate: goal => { session.goal = goal; sessions.save(session); },
             onAgentCreated: worker => activeAgents.push(worker),
@@ -1775,7 +2011,10 @@ async function executeSessionTask(params: SessionTaskParams): Promise<{ status: 
             autoApprove: useYolo,
             maxRetries: effectiveRetries,
             requestApproval,
-            llm: new LLMClient({ ...currentConfig, model, maxRetries: effectiveRetries }),
+            execWrapper: execWrapperFor(workspace),
+            pluginSkills: integrations.pluginSkills(workspace),
+            alwaysOnRules: integrations.alwaysOnRules(workspace),
+            llm: new LLMClient({ ...currentConfig, model, fallbackModels: fallbackModelsFor(model), maxRetries: effectiveRetries }),
             onEvent: handleAgentEvent,
           });
           activeAgents.push(agent);
@@ -1885,13 +2124,20 @@ async function executeCliTask(params: CliTaskParams): Promise<{ status: RunStatu
   const session = sessions.get(workspace, sessionId);
   const useYolo = currentConfig.yoloMode === true;
   const startedAt = Date.now();
+  // Claude Code is routed through Alisa when this project turned it on, or
+  // when every agent goes through one gateway (Settings → Providers); so are
+  // Codex and OpenCode then. The variables and flags go to this one child
+  // process; nothing global is changed.
+  const claudeRoute = definition.id === 'claude' ? integrations.claudeEnv(workspace) : null;
+  const agentRoute = definition.id === 'claude' ? null : integrations.agentLaunch(definition.id, providerKey);
+  const routedModel = claudeRoute?.ANTHROPIC_MODEL ?? (agentRoute ? `${agentRoute.provider} · ${agentRoute.model}` : undefined);
 
   const taskState: TaskStateEvent = {
     type: 'task_state',
     sessionId: session.id,
     status: 'thinking',
-    detail: `Starting ${definition.label}`,
-    model: model || definition.label,
+    detail: routedModel ? `Starting ${definition.label} via Alisa → ${routedModel}` : `Starting ${definition.label}`,
+    model: model || routedModel || definition.label,
     mode: 'code',
     startedAt,
     yolo: useYolo,
@@ -1937,8 +2183,14 @@ async function executeCliTask(params: CliTaskParams): Promise<{ status: RunStatu
       agentId,
       cwd,
       prompt,
-      model,
+      // An explicit --model still wins; otherwise a routed Claude Code uses
+      // ANTHROPIC_MODEL from the project's routing. Routed OpenCode needs the
+      // gateway's provider prefix on it.
+      model: agentRoute && definition.id === 'opencode' ? routedOpenCodeModel(model) : model,
       yolo: useYolo,
+      envPatch: claudeRoute ?? agentRoute?.env ?? null,
+      // Plugins (Claude Code) or the gateway (Codex), for this process only.
+      extraArgs: definition.id === 'claude' ? integrations.claudePluginArgs(workspace) : agentRoute?.args,
       signal,
       callbacks: {
         onOutput: (chunk, stream) => {
@@ -1967,7 +2219,7 @@ async function executeCliTask(params: CliTaskParams): Promise<{ status: RunStatu
       role: 'assistant',
       content: transcript || detail,
       timestamp: Date.now(),
-      metadata: { model: definition.label, cliAgent: definition.id, error: finalStatus === 'error' },
+      metadata: { model: routedModel ? `${definition.label} → ${routedModel}` : definition.label, cliAgent: definition.id, error: finalStatus === 'error' },
     });
     sessions.save(session);
     broadcast({ type: 'message_added', message: session.messages.at(-1)! });
@@ -2088,13 +2340,12 @@ wss.on('error', (err: any) => {
 
 wss.on('connection', (ws: WebSocket) => {
   let activeRunId: string | undefined;
-  const terminalSessions = new TerminalSessionManager();
   /**
    * Events are tagged with the run that produced them so the worktree workspace can
-   * route each agent's stream to its own tab. Events without a run (terminal,
-   * approvals, errors) pass through untouched.
+   * route each agent's stream to its own tab. Events without a run (approvals,
+   * errors) pass through untouched.
    */
-  const broadcast = (event: AgentEvent | SessionSavedEvent | TaskStateEvent | TerminalServerEvent | Record<string, any>) => {
+  const broadcast = (event: AgentEvent | SessionSavedEvent | TaskStateEvent | Record<string, any>) => {
     if (ws.readyState !== WebSocket.OPEN) return;
     const payload = (activeRunId && typeof event === 'object' && event !== null && !('runId' in event))
       ? { ...event, runId: activeRunId }
@@ -2114,57 +2365,9 @@ wss.on('connection', (ws: WebSocket) => {
         else orchestrator.abortAll('Stopped by user');
         return;
       }
-      if (msg.type === 'terminal_start') {
-        let target: TerminalTarget;
-        if (msg.target === 'ssh') {
-          const host = typeof msg.host === 'string' ? msg.host.trim() : '';
-          const username = typeof msg.username === 'string' ? msg.username.trim() : '';
-          const rawIdentityFile = typeof msg.identityFile === 'string' ? msg.identityFile.trim() : '';
-          const userHome = process.env.USERPROFILE || process.env.HOME || process.cwd();
-          const identityFile = rawIdentityFile
-            ? rawIdentityFile.startsWith('~/') ? path.join(userHome, rawIdentityFile.slice(2)) : path.resolve(rawIdentityFile)
-            : undefined;
-          const remoteCwd = typeof msg.remoteCwd === 'string' && msg.remoteCwd.trim() ? msg.remoteCwd.trim() : undefined;
-          target = { kind: 'ssh', host, username, port: Number(msg.port ?? 22), identityFile, remoteCwd };
-        } else {
-          // A worktree id opens the shell inside that agent's checkout. Worktrees
-          // live outside the active workspace, so the workspace containment rule
-          // is replaced by the registry's own validation.
-          const worktreeId = typeof msg.worktreeId === 'string' ? msg.worktreeId.trim() : '';
-          if (worktreeId) {
-            const resolved = await worktrees.resolvePath(currentConfig.workspaceDir, worktreeId);
-            if (!fs.existsSync(resolved.meta.path)) throw new Error('Worktree directory was not found');
-            target = { kind: 'local', cwd: resolved.meta.path };
-          } else {
-            const requestedWorkdir = typeof msg.workdir === 'string' && msg.workdir.trim() ? msg.workdir.trim() : currentConfig.workspaceDir;
-            const candidate = path.isAbsolute(requestedWorkdir)
-              ? path.resolve(requestedWorkdir)
-              : path.resolve(currentConfig.workspaceDir, requestedWorkdir);
-            if (!isPathInsideWorkspace(candidate, currentConfig.workspaceDir)) throw new Error('Local terminal directory must stay inside the active workspace');
-            const workdir = resolveWorkspacePath(currentConfig.workspaceDir, candidate);
-            if (!fs.existsSync(workdir) || !fs.statSync(workdir).isDirectory()) throw new Error('Local terminal directory was not found');
-            target = { kind: 'local', cwd: workdir };
-          }
-        }
-        const info = terminalSessions.start(target, {
-          onOutput: (sessionId, output, stream) => broadcast({ type: 'terminal_output', sessionId, data: output, stream }),
-          onExit: (sessionId, code, signal, reason) => broadcast({ type: 'terminal_exit', sessionId, code, signal, reason }),
-          onError: (sessionId, error) => broadcast({ type: 'terminal_error', sessionId, message: error.message }),
-        });
-        broadcast({ type: 'terminal_started', ...info });
-        return;
-      }
-      if (msg.type === 'terminal_input') {
-        if (typeof msg.sessionId !== 'string' || typeof msg.data !== 'string') throw new Error('Terminal session and input are required');
-        terminalSessions.write(msg.sessionId, msg.data);
-        return;
-      }
-      if (msg.type === 'terminal_stop') {
-        if (typeof msg.sessionId !== 'string') throw new Error('Terminal session is required');
-        terminalSessions.stop(msg.sessionId);
-        return;
-      }
-if (msg.type === 'super_agent_start') {
+      // Integrated terminals are hosted by the Rust core (alisa-core terminal.rs)
+      // and reached through Tauri commands, not this socket.
+      if (msg.type === 'super_agent_start') {
         if (typeof msg.goal !== 'string' || !msg.goal.trim()) throw new Error('A goal is required to start the Super Agent');
         if (orchestrator.isWorkspaceBusy(currentConfig.workspaceDir)) throw new Error('A task is already running in this workspace');
         const goal = msg.goal.trim();
@@ -2209,7 +2412,9 @@ if (msg.type === 'super_agent_start') {
               maxParallel: orchestrator.capacity,
               cliAgents: agents.filter(agent => agent.installed).map(agent => ({ id: agent.id, label: agent.label })),
               autoApprove: useYolo,
-              llmConfig: { ...currentConfig, model: currentConfig.model },
+              llmConfig: { ...currentConfig, model: currentConfig.model, fallbackModels: fallbackModelsFor(currentConfig.model) },
+              pluginSkills: integrations.pluginSkills(workspace),
+              alwaysOnRules: integrations.alwaysOnRules(workspace),
               contextWindow,
               maxIterations: typeof msg.maxIterations === 'number' ? msg.maxIterations : 80,
               sessionGoal: session.goal,
@@ -2320,15 +2525,10 @@ if (msg.type === 'super_agent_start') {
       });
       return;
     } catch (err: any) {
-      if (typeof msg?.type === 'string' && msg.type.startsWith('terminal_')) {
-        broadcast({ type: 'terminal_error', sessionId: typeof msg.sessionId === 'string' ? msg.sessionId : '', message: err.message || 'Terminal request failed' });
-      } else {
-        broadcast({ type: 'error', message: err.message || 'Task failed' });
-      }
+      broadcast({ type: 'error', message: err.message || 'Task failed' });
     }
   });
   ws.on('close', () => {
-    terminalSessions.disposeAll();
     detachOrchestrator();
     coordinatorListeners.delete(broadcast);
     // Runs deliberately outlive the socket so an agent keeps working when the UI

@@ -6,12 +6,21 @@ export interface RetryInfo {
   error: Error;
   delayMs: number;
   willRetry: boolean;
+  /** The model that failed. */
+  model?: string;
+  /** Set when the next attempt uses this fallback model instead. */
+  switchedTo?: string;
 }
 
 export interface LLMConfig {
   apiKey: string;
   baseURL: string;
   model: string;
+  /**
+   * Models to move to, in order, when `model` keeps failing with a quota,
+   * rate-limit or provider error (or is not served at all).
+   */
+  fallbackModels?: string[];
   temperature?: number;
   maxTokens?: number;
   maxRetries?: number;
@@ -19,6 +28,11 @@ export interface LLMConfig {
   connectTimeoutMs?: number;
   streamInactivityTimeoutMs?: number;
 }
+
+/** Consecutive retryable failures of one model before moving to the next. */
+export const FALLBACK_AFTER_FAILURES = 2;
+/** How long a fallback stays in use before the first model is tried again. */
+export const FALLBACK_COOLDOWN_MS = 5 * 60 * 1000;
 
 export interface StreamCallbacks {
   onToken?: (token: string) => void;
@@ -117,6 +131,39 @@ export function isRetryableError(err: any): boolean {
   return false;
 }
 
+/** A key or permission problem: every model and every retry fails the same way. */
+export function isAuthFailure(err: any): boolean {
+  const msg = String(err?.message || err || '');
+  if (err?.status === 401 || err?.status === 403) return !isRetryableError(err);
+  return /\b401\b/.test(msg) && /unauthori[sz]ed|invalid api key|invalid_api_key/i.test(msg);
+}
+
+/**
+ * The model itself is not available (unknown, removed, not routed), which a
+ * different model may fix but waiting will not.
+ */
+export function isModelUnavailable(err: any): boolean {
+  const msg = String(err?.message || err || '').toLowerCase();
+  const status = typeof err?.status === 'number' ? err.status : undefined;
+  if (status === 404) return true;
+  return (status === 400 || status === 422 || msg.includes('(400)') || msg.includes('(404)'))
+    && /model|no route|no provider|not supported|unsupported|ambiguous/.test(msg);
+}
+
+/**
+ * Fails the same way however often it is sent: a bad key, a malformed request
+ * (4xx without a sign of overload) or an abort. Anything else is retried.
+ */
+export function isFinalError(err: any): boolean {
+  if (!err) return true;
+  const msg = String(err.message || err).toLowerCase();
+  if (msg.includes('task aborted') || msg.includes('user aborted')) return true;
+  if (isRetryableError(err)) return false;
+  if (isAuthFailure(err)) return true;
+  const status = typeof err.status === 'number' ? err.status : undefined;
+  return status !== undefined && status >= 400 && status < 500;
+}
+
 function delayWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error('Task aborted'));
@@ -170,6 +217,18 @@ function readWithTimeout<T>(
   });
 }
 
+/**
+ * Which fallback is in use, per gateway and model list, shared by every
+ * client in the process: each chat message builds a new client, and it should
+ * not try the exhausted model again until the cooldown ends.
+ */
+const fallbackState = new Map<string, { index: number; until: number }>();
+
+/** Forget every switch (the user chose a model or changed providers). */
+export function resetModelFallbacks() {
+  fallbackState.clear();
+}
+
 export class LLMClient {
   private config: LLMConfig;
 
@@ -192,10 +251,41 @@ export class LLMClient {
       ...config,
       ...(config.baseURL ? { baseURL: config.baseURL.replace(/\/+$/, '') } : {}),
     };
+    // Choosing a model on a live client means trying it.
+    if (config.model !== undefined || config.fallbackModels !== undefined) fallbackState.delete(this.fallbackKey());
+  }
+
+  private fallbackKey() {
+    return `${this.config.baseURL}\n${this.models().join('\n')}`;
+  }
+
+  /** Index into `models()` in use now; 0 once the cooldown has passed. */
+  private modelIndex(): number {
+    const key = this.fallbackKey();
+    const state = fallbackState.get(key);
+    if (!state) return 0;
+    if (Date.now() >= state.until || state.index >= this.models().length) {
+      fallbackState.delete(key);
+      return 0;
+    }
+    return state.index;
   }
 
   getConfig(): LLMConfig {
     return { ...this.config };
+  }
+
+  /** The chosen model, then its fallbacks without repeats. */
+  models(): string[] {
+    const list = [this.config.model, ...(this.config.fallbackModels ?? [])]
+      .map(model => (typeof model === 'string' ? model.trim() : ''))
+      .filter(Boolean);
+    return [...new Set(list)];
+  }
+
+  /** The model the next request goes to (a fallback while one is in use). */
+  activeModel(): string {
+    return this.models()[this.modelIndex()] ?? this.config.model;
   }
 
   /**
@@ -211,24 +301,38 @@ export class LLMClient {
     const initialDelay = this.config.retryDelayMs ?? (isTestEnv ? 10 : 1500);
 
     let lastError: any;
+    let failuresOfModel = 0;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (signal?.aborted) throw new Error('Task aborted');
+      const model = this.activeModel();
       try {
-        return await this.executeChatStream(messages, tools, callbacks, signal);
+        return await this.executeChatStream(messages, tools, callbacks, signal, model);
       } catch (err: any) {
         lastError = err;
-        const isAuthError = err?.message?.includes('401') && (err?.message?.includes('Unauthorized') || err?.message?.includes('Invalid API key'));
-        const retryable = isRetryableError(err) || !isAuthError;
-        const hasMoreAttempts = attempt < maxAttempts;
-
-        if (!hasMoreAttempts || !retryable || signal?.aborted) {
-          throw err;
-        }
+        if (signal?.aborted) throw err;
+        const models = this.models();
+        const index = Math.max(0, models.indexOf(model));
+        const hasFallback = index + 1 < models.length;
+        // A model that is not served, or one that keeps failing with quota,
+        // rate-limit or provider errors, hands over to the next one. A bad
+        // key fails for every model, so it stays final.
+        const unavailable = isModelUnavailable(err) && !isAuthFailure(err);
+        const final = isFinalError(err) && !unavailable;
+        failuresOfModel++;
+        const switchNow = hasFallback && !final && (unavailable || failuresOfModel >= FALLBACK_AFTER_FAILURES);
+        if (final || attempt >= maxAttempts || (unavailable && !hasFallback)) throw err;
 
         callbacks.onResetPartialStream?.();
-        const delayMs = Math.min(15000, Math.round(initialDelay * Math.pow(1.35, attempt - 1) + Math.random() * 400));
-        callbacks.onRetry?.({ attempt, maxRetries: maxAttempts, error: err, delayMs, willRetry: true });
-        await delayWithSignal(delayMs, signal);
+        let switchedTo: string | undefined;
+        if (switchNow) {
+          fallbackState.set(this.fallbackKey(), { index: index + 1, until: Date.now() + FALLBACK_COOLDOWN_MS });
+          switchedTo = models[index + 1];
+          failuresOfModel = 0;
+        }
+        // Moving to another model is worth trying at once.
+        const delayMs = switchedTo ? 0 : Math.min(15000, Math.round(initialDelay * Math.pow(1.35, attempt - 1) + Math.random() * 400));
+        callbacks.onRetry?.({ attempt, maxRetries: maxAttempts, error: err, delayMs, willRetry: true, model, switchedTo });
+        if (delayMs > 0) await delayWithSignal(delayMs, signal);
       }
     }
     throw lastError || new Error('LLM execution failed after retries');
@@ -238,7 +342,8 @@ export class LLMClient {
     messages: Message[],
     tools: Array<{ type: 'function'; function: any }>,
     callbacks: StreamCallbacks,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    model: string = this.config.model,
   ): Promise<{ content: string; thought: string; toolCalls: ToolCall[]; finishReason: string; model: string }> {
     const formattedMessages = messages.map(m => {
       const msg: any = {
@@ -254,7 +359,7 @@ export class LLMClient {
     });
 
     const body: any = {
-      model: this.config.model,
+      model,
       messages: formattedMessages,
       temperature: this.config.temperature,
       max_tokens: this.config.maxTokens,
@@ -323,7 +428,7 @@ export class LLMClient {
     let fullThought = '';
     let toolCallsMap = new Map<number, { id: string; name: string; args: string }>();
     let finishReason = '';
-    let resolvedModel = this.config.model;
+    let resolvedModel = model;
     let completed = false;
 
     const consume = (line: string) => {

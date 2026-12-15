@@ -18,6 +18,7 @@ import {
   WorktreeTile,
 } from './WorktreeTile.tsx';
 import { WorktreeReviewModal } from './WorktreeReviewModal.tsx';
+import { terminalStore, useTerminalEntries } from '../terminal-store';
 import { API_BASE } from './WorktreeTile.tsx';
 import type { CliAgentAvailability, RunSnapshot, WorktreeRecord } from '../orchestrator-types';
 
@@ -46,6 +47,7 @@ export function OrchestratorView(props: OrchestratorViewProps) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [reviewing, setReviewing] = useState<WorktreeRecord | null>(null);
+  const terminalEntries = useTerminalEntries();
   const [transcripts, setTranscripts] = useState<Record<string, string>>({});
 
   // Title becomes both the worktree slug and the initial task, so one field is
@@ -167,7 +169,8 @@ export function OrchestratorView(props: OrchestratorViewProps) {
     setError('');
     try {
       const result = await postJson('/api/worktrees/merge', { id: record.id });
-      setNotice(result.conflicted ? 'Merge hit conflicts — resolve them in the main workspace' : result.alreadyUpToDate ? 'Already up to date' : `Merged ${record.branch}`);
+      if (result.conflicted) setError(result.message || `${record.branch} conflicts with main; nothing was changed. Open its review to update it from main.`);
+      else setNotice(result.alreadyUpToDate ? 'Already up to date' : `Merged ${record.branch}`);
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to merge');
@@ -180,6 +183,8 @@ export function OrchestratorView(props: OrchestratorViewProps) {
     setBusy(true);
     setError('');
     try {
+      // Its terminals hold the folder open (Windows refuses to delete it).
+      await terminalStore.closeOwner(`worktree:${record.id}`);
       await postJson('/api/worktrees/remove', { id: record.id, deleteBranch: true });
       await refresh();
     } catch (err) {
@@ -338,6 +343,12 @@ export function OrchestratorView(props: OrchestratorViewProps) {
           onClose={() => setReviewing(null)}
           onMerged={() => void refresh()}
           onSendNotes={sendNotes}
+          terminalAgents={terminalEntries
+            .filter(entry => entry.info.owner === `worktree:${reviewing.id}` && entry.info.agent && !entry.ended)
+            .map(entry => ({ id: entry.id, label: entry.info.label ?? entry.info.agent ?? 'agent' }))}
+          onSendNotesToTerminal={(terminalSession, prompt) => {
+            if (terminalStore.paste(terminalSession, prompt)) setNotice('Notes pasted into the agent terminal');
+          }}
         />
       )}
     </div>

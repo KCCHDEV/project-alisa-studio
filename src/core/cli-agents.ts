@@ -189,11 +189,15 @@ function pathDirectories(): string[] {
   return raw.split(path.delimiter).map(entry => entry.trim().replace(/^"|"$/g, '')).filter(Boolean);
 }
 
+/** Kinds of file the runner can start on Windows (`.cmd`/`.bat` go through cmd.exe). */
+const WINDOWS_LAUNCHABLE = new Set(['.com', '.exe', '.bat', '.cmd']);
+
 function windowsExtensions(): string[] {
   const raw = process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD';
-  const extensions = raw.split(';').map(value => value.trim()).filter(Boolean);
-  // An extensionless match still wins on some setups, so try it first.
-  return ['', ...extensions];
+  // PATHEXT order, like cmd.exe. An extensionless file is never tried: npm puts
+  // a POSIX shell script named `codex` next to `codex.cmd`, and Windows cannot
+  // run it. Script hosts (.js, .vbs…) are skipped for the same reason.
+  return raw.split(';').map(value => value.trim().toLowerCase()).filter(value => WINDOWS_LAUNCHABLE.has(value));
 }
 
 /** Locate an executable without spawning a shell. */
@@ -201,7 +205,7 @@ export function resolveExecutable(command: string): string | null {
   const isWindows = process.platform === 'win32';
   for (const directory of pathDirectories()) {
     for (const extension of isWindows ? windowsExtensions() : ['']) {
-      const candidate = path.join(directory, `${command}${extension.toLowerCase()}`);
+      const candidate = path.join(directory, `${command}${extension}`);
       try {
         if (!fs.statSync(candidate).isFile()) continue;
         if (!isWindows) fs.accessSync(candidate, fs.constants.X_OK);
@@ -324,13 +328,14 @@ export function buildCliInvocation(agent: CliAgentDefinition, options: {
   model?: string;
   /** Mirrors the app's YOLO setting: run without stopping for approvals. */
   yolo?: boolean;
+  /** Flags for this run only, such as Claude Code's `--plugin-dir <dir>` pairs. */
+  extraArgs?: string[];
 }): { command: string; args: string[]; stdin?: string } {
   const base = agent.buildArgs(options.prompt, { model: options.model, cwd: options.cwd });
-  // Subcommand flags must precede a trailing positional prompt, so YOLO flags are
-  // spliced in directly after the base command rather than appended.
-  const args = options.yolo && agent.yoloArgs?.length
-    ? [base[0], ...agent.yoloArgs, ...base.slice(1)]
-    : base;
+  // Subcommand flags must precede a trailing positional prompt, so YOLO and extra
+  // flags are spliced in directly after the base command rather than appended.
+  const inserted = [...(options.yolo && agent.yoloArgs?.length ? agent.yoloArgs : []), ...(options.extraArgs ?? [])];
+  const args = inserted.length ? [base[0], ...inserted, ...base.slice(1)] : base;
   if (!agent.promptOnStdin) return { command: agent.command, args };
   return { command: agent.command, args, stdin: options.prompt };
 }

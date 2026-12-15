@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bot, GitMerge, Loader2, Send, Square, Trash2 } from 'lucide-react';
 import { API_BASE, WS_URL } from '../WorktreeTile.tsx';
 import type { RunSnapshot, WorktreeRecord } from '../../orchestrator-types';
+import { terminalStore } from '../../terminal-store';
 
 interface AgentChatPaneProps {
   worktreeId?: string;
@@ -156,7 +157,7 @@ export function AgentChatPane(props: AgentChatPaneProps) {
     if (!record) return;
     try {
       const result = await postJson<any>('/api/worktrees/merge', { id: record.id });
-      onNotice(result.conflicted ? 'Merge hit conflicts in the main workspace' : result.alreadyUpToDate ? 'Already up to date' : `Merged ${record.branch}`);
+      onNotice(result.conflicted ? `${record.branch} conflicts with main; nothing was changed. Review it to update it from main.` : result.alreadyUpToDate ? 'Already up to date' : `Merged ${record.branch}`);
       onChanged();
     } catch (err) {
       onNotice(err instanceof Error ? err.message : 'Unable to merge');
@@ -166,6 +167,8 @@ export function AgentChatPane(props: AgentChatPaneProps) {
   const remove = useCallback(async () => {
     if (!record) return;
     try {
+      // Its terminals hold the folder open (Windows refuses to delete it).
+      await terminalStore.closeOwner(`worktree:${record.id}`);
       await postJson('/api/worktrees/remove', { id: record.id, deleteBranch: true });
       onNotice(`Removed ${record.title}`);
       onChanged();

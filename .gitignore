@@ -50,6 +50,9 @@ src-tauri/binaries/*
 .alisa-schedules.json*
 .alisa-worktrees.json*
 .alisa-annotations.json*
+# Rust core: per-project routing/runtime settings and the Bun hand-off file
+alisa-integrations.json*
+.alisa-bridge.json*
 
 # Per-agent CLI configs created by local coding tools
 opencode.json

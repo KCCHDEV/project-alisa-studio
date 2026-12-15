@@ -11,6 +11,7 @@ import {
   worktreeBranchName,
 } from '../core/worktree.ts';
 import { AtomicJsonStore } from './config-store.ts';
+import { copyIntoWorktree, type CopyReport } from './worktree-setup.ts';
 import {
   branchExists,
   createWorktree,
@@ -47,6 +48,8 @@ export interface WorktreeRecord extends WorktreeMeta {
   status: WorktreeStatus;
   /** Registered by Alisa but no longer listed by git (deleted by hand). */
   orphaned: boolean;
+  /** Only on a record just created: files copied in from the project. */
+  setup?: CopyReport;
 }
 
 export interface WorktreeRepoInfo {
@@ -71,7 +74,13 @@ export class WorktreeRegistry {
   private readonly store: AtomicJsonStore<WorktreeStoreShape>;
   private cache: WorktreeMeta[];
 
-  constructor(options: { runtimeDir: string; worktreeRootOverride?: string }) {
+  constructor(options: {
+    runtimeDir: string;
+    worktreeRootOverride?: string;
+    /** Files to copy from the project into each new worktree (`.env`…). */
+    copyFilesFor?: (workspace: string) => string[];
+  }) {
+    this.copyFilesFor = options.copyFilesFor;
     this.store = new AtomicJsonStore<WorktreeStoreShape>(
       path.join(path.resolve(options.runtimeDir), '.alisa-worktrees.json'),
       { backupCount: 2 },
@@ -82,6 +91,7 @@ export class WorktreeRegistry {
   }
 
   private readonly worktreeRootOverride?: string;
+  private readonly copyFilesFor?: (workspace: string) => string[];
 
   /**
    * Persisted metadata is the only trustworthy mapping from a UI id to a real
@@ -230,8 +240,20 @@ export class WorktreeRegistry {
       updatedAt: Date.now(),
     };
     this.upsert(meta);
+    // Copy before the status, so the agent finds the files and the status
+    // shows what git thinks of them.
+    const patterns = this.copyFilesFor?.(options.workspace) ?? [];
+    let setup: CopyReport | undefined;
+    if (patterns.length) {
+      // The project may be a folder inside the repository: copy into the same folder of the worktree.
+      const inside = path.relative(info.repoRoot, path.resolve(options.workspace));
+      const projectInWorktree = inside && !inside.startsWith('..') && !path.isAbsolute(inside) ? path.join(meta.path, inside) : meta.path;
+      setup = fs.existsSync(projectInWorktree)
+        ? copyIntoWorktree(path.resolve(options.workspace), projectInWorktree, patterns)
+        : { copied: [], kept: [], skipped: patterns.map(pattern => ({ path: pattern, reason: 'the project folder is not in this worktree' })) };
+    }
     const status = await worktreeStatus(meta.path, baseRef).catch(() => fallbackStatus(meta, entry));
-    return { ...meta, status, orphaned: false };
+    return { ...meta, status, orphaned: false, ...(setup ? { setup } : {}) };
   }
 
   async update(id: string, patch: Partial<Pick<WorktreeMeta, 'title' | 'prompt' | 'sessionId' | 'cliAgentId' | 'engine'>>): Promise<WorktreeMeta> {
@@ -249,11 +271,42 @@ export class WorktreeRegistry {
   }
 
   async remove(options: { workspace: string; id: string; deleteBranch?: boolean }): Promise<{ removed: boolean; branchDeleted: boolean }> {
-    const { meta } = await this.resolvePath(options.workspace, options.id);
+    const meta = this.get(options.id);
+    if (!meta) throw new Error('Unknown worktree');
     const info = await this.repoInfo(options.workspace);
-    if (!info.repoRoot) throw new Error('Git worktrees are not available for this workspace');
+    if (!info.repoRoot || !info.worktreeRoot) throw new Error('Git worktrees are not available for this workspace');
+    // The stored path must still be a folder inside the current worktree root
+    // (never the root itself): only then may anything there be deleted.
+    let resolved: string;
+    try {
+      resolved = resolveInsideRoot(info.worktreeRoot, meta.path);
+    } catch {
+      throw new Error('Worktree path is outside the worktree root');
+    }
+    const rootReal = (() => { try { return fs.realpathSync.native(info.worktreeRoot!); } catch { return info.worktreeRoot!; } })();
+    if (!samePath(resolved, meta.path) || samePath(resolved, rootReal) || samePath(meta.path, info.worktreeRoot)) {
+      throw new Error('Worktree path is outside the worktree root');
+    }
 
-    await removeWorktree({ repoRoot: info.repoRoot, worktreePath: meta.path, force: true });
+    const registered = async () => (await listWorktreeEntries(info.repoRoot!).catch(() => [])).some(entry => !entry.prunable && samePath(entry.path, meta.path));
+    if (await registered()) {
+      try {
+        await removeWorktree({ repoRoot: info.repoRoot, worktreePath: meta.path, force: true });
+      } catch (error) {
+        // On Windows a program holding a file there (an editor, a dev server,
+        // a shell still exiting) makes git stop half way: it forgets the
+        // worktree but leaves files. Those are finished below.
+        if (await registered()) throw error;
+      }
+    }
+    // What git left, or a folder git had already forgotten (an earlier attempt).
+    if (fs.existsSync(meta.path)) {
+      try {
+        await removeTreeWithRetries(meta.path);
+      } catch {
+        throw new Error(`Some files in ${meta.path} are still in use (an editor, a dev server or a terminal?). Close it and try again.`);
+      }
+    }
     await pruneWorktrees(info.repoRoot).catch(() => undefined);
 
     let branchDeleted = false;
@@ -307,6 +360,53 @@ export class WorktreeRegistry {
       return { branch, targetPath };
     }
     throw new Error('Could not allocate a free worktree name for this task');
+  }
+}
+
+/**
+ * Delete a folder that git has let go of. Links and junctions inside it are
+ * removed as links: their targets (outside the worktree, maybe) are never
+ * entered. Files a program still holds get a few more tries.
+ */
+export async function removeTreeWithRetries(target: string, attempts = 8, delayMs = 250): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await removeTree(target);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= attempts || !['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(code ?? '')) throw error;
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+async function removeTree(target: string): Promise<void> {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.lstat(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  // A Windows junction can read as a plain folder: readlink tells it apart.
+  const link = stat.isSymbolicLink() || (stat.isDirectory() && await fs.promises.readlink(target).then(() => true, () => false));
+  if (link) {
+    await fs.promises.unlink(target).catch(() => fs.promises.rmdir(target));
+    return;
+  }
+  if (stat.isDirectory()) {
+    for (const name of await fs.promises.readdir(target)) await removeTree(path.join(target, name));
+    await fs.promises.rmdir(target);
+    return;
+  }
+  try {
+    await fs.promises.unlink(target);
+  } catch (error) {
+    // Read-only files (Windows) need write permission to be deleted.
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM' && (error as NodeJS.ErrnoException).code !== 'EACCES') throw error;
+    await fs.promises.chmod(target, 0o666);
+    await fs.promises.unlink(target);
   }
 }
 

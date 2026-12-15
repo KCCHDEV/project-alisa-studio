@@ -1,11 +1,11 @@
 import { discoverSkills } from './skills';
 import { ToolRegistry } from '../tools/registry.ts';
-import { LLMClient, isRetryableError } from '../llm/client.ts';
+import { LLMClient, isFinalError, isModelUnavailable, isRetryableError } from '../llm/client.ts';
 import { ContextManager, estimateMessageTokens, type ActiveSkill } from './context.ts';
 import { ContextCompactor } from './compactor.ts';
 import { loadProjectInstructions } from './instructions.ts';
 import { TaskSupervisor } from './supervisor.ts';
-import type { Goal, Message, AgentEvent, AgentMode, AgentStatus, ToolCall, CoordinatorBridge } from './types.ts';
+import type { Goal, Message, AgentEvent, AgentMode, AgentStatus, ToolCall, CoordinatorBridge, ExecutionContext } from './types.ts';
 
 export interface AgentOptions {
   cwd: string;
@@ -28,6 +28,12 @@ export interface AgentOptions {
    * tools. A worker agent leaves this unset and therefore cannot spawn agents.
    */
   coordinator?: CoordinatorBridge;
+  /** Routes terminal commands into the project's sandbox or WSL when set. */
+  execWrapper?: ExecutionContext['execWrapper'];
+  /** Skills from plugins enabled for the project. */
+  pluginSkills?: ExecutionContext['pluginSkills'];
+  /** Rules of the plugins that come with Alisa, in every request. */
+  alwaysOnRules?: ActiveSkill[];
 }
 
 const isTestEnv = typeof process !== 'undefined' && (Boolean(process.env?.NODE_ENV === 'test') || Boolean(process.env?.BUN_TEST));
@@ -49,6 +55,9 @@ export class Agent {
   private contextWindow: number;
   private onGoalUpdate?: AgentOptions['onGoalUpdate'];
   private coordinator?: CoordinatorBridge;
+  private execWrapper?: ExecutionContext['execWrapper'];
+  private pluginSkills?: ExecutionContext['pluginSkills'];
+  private alwaysOnRules: ActiveSkill[];
   private lastResponseModel = '';
   private isAborted = false;
   private currentAbortController: AbortController | null = null;
@@ -75,6 +84,9 @@ export class Agent {
     this.contextWindow = Math.max(8_000, Math.round(options.contextWindow || 128_000));
     this.onGoalUpdate = options.onGoalUpdate;
     this.coordinator = options.coordinator;
+    this.execWrapper = options.execWrapper;
+    this.pluginSkills = options.pluginSkills;
+    this.alwaysOnRules = options.alwaysOnRules ?? [];
   }
 
   setStatus(status: AgentStatus, detail?: string) {
@@ -98,7 +110,7 @@ export class Agent {
 
   private loadActiveSkills(skillNames: string[]): ActiveSkill[] {
     const selected = new Set(skillNames.slice(0, 20));
-    return discoverSkills(this.cwd).filter(skill => selected.has(skill.name));
+    return discoverSkills(this.cwd, this.pluginSkills).filter(skill => selected.has(skill.name));
   }
 
   emit(event: AgentEvent) {
@@ -175,6 +187,7 @@ export class Agent {
         compResult.compacted,
         this.getWorkspaceContext(),
         this.loadActiveSkills(skillNames),
+        this.alwaysOnRules,
       );
       const usedTokens = estimateMessageTokens(preparedMessages);
       const percent = Math.min(100, Math.round((usedTokens / this.contextWindow) * 100));
@@ -207,7 +220,9 @@ export class Agent {
             onRetry: (info) => {
               const seconds = Math.max(1, Math.round(info.delayMs / 1000));
               const shortErr = info.error.message.replace(/^LLM API Error \(\d+\):\s*/i, '').slice(0, 60);
-              const detail = `🔄 OmniRoute / Model overload (${shortErr}) กำลังลองใหม่อัตโนมัติ ${info.attempt}/${info.maxRetries} (${seconds}s)...`;
+              const detail = info.switchedTo
+                ? `🔀 ${info.model || 'โมเดลเดิม'} ใช้ไม่ได้ (${shortErr}) — สลับไปใช้ ${info.switchedTo}`
+                : `🔄 OmniRoute / Model overload (${shortErr}) กำลังลองใหม่อัตโนมัติ ${info.attempt}/${info.maxRetries} (${seconds}s)...`;
               this.setStatus('thinking', detail);
               this.emit({
                 type: 'retry_attempt',
@@ -215,6 +230,8 @@ export class Agent {
                 maxRetries: info.maxRetries,
                 error: info.error.message,
                 delayMs: info.delayMs,
+                ...(info.model ? { model: info.model } : {}),
+                ...(info.switchedTo ? { switchedTo: info.switchedTo } : {}),
               });
             },
           },
@@ -231,8 +248,9 @@ export class Agent {
       } catch (err: any) {
         if (this.isAborted) break;
         const errMsg = err.message || 'LLM execution failed';
-        const isAuthError = errMsg.includes('401') && (errMsg.includes('Unauthorized') || errMsg.includes('Invalid API key'));
-        const retryable = isRetryableError(err) || !isAuthError;
+        // A bad key or a request the provider rejects fails the same way every
+        // time; the client has already moved through the fallback models.
+        const retryable = !isFinalError(err) && !isModelUnavailable(err);
         if (retryable && cycleRetries < this.maxRetries) {
           cycleRetries++;
           const waitMs = isTestEnv ? 5 : Math.min(10000, Math.round(1500 * Math.pow(1.25, cycleRetries - 1)));
@@ -389,6 +407,8 @@ export class Agent {
               cwd: this.cwd,
               sessionId: this.sessionId,
               env: {},
+              execWrapper: this.execWrapper,
+              pluginSkills: this.pluginSkills,
               signal: this.currentAbortController.signal,
               emitEvent: (ev) => this.emit(ev),
               coordinator: this.coordinator,

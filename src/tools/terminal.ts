@@ -35,8 +35,12 @@ export const terminalTool: ToolDefinition<z.input<typeof TerminalInputSchema>, {
     context.signal?.throwIfAborted();
     const targetDir = resolveWorkspacePath(context.cwd, args.workdir || '.');
     const isWindows = process.platform === 'win32';
-    const shell = isWindows ? (process.env.ComSpec || 'cmd.exe') : '/bin/bash';
-    const shellArgs = isWindows ? ['/d', '/s', '/c', args.command] : ['-c', args.command];
+    // A project with a Docker/Podman sandbox or WSL runtime runs the command
+    // there; the plan is null for folders the runtime cannot see.
+    const plan = context.execWrapper?.(args.command, targetDir) ?? null;
+    const shell = plan ? plan.command : isWindows ? (process.env.ComSpec || 'cmd.exe') : '/bin/bash';
+    const shellArgs = plan ? plan.args : isWindows ? ['/d', '/s', '/c', args.command] : ['-c', args.command];
+    const runtimeLabel = plan ? `[runtime: ${plan.label}]\n` : '';
 
     return new Promise((resolve, reject) => {
       let stdout = '';
@@ -104,7 +108,7 @@ export const terminalTool: ToolDefinition<z.input<typeof TerminalInputSchema>, {
           cleanup();
           const combined = (stdout + (stderr ? `\n[STDERR]\n${stderr}` : '')).trim();
           resolve({
-            output: (stopReason ? `[${stopReason}]\n` : '') + (combined || '(Command produced no output)'),
+            output: runtimeLabel + (stopReason ? `[${stopReason}]\n` : '') + (combined || '(Command produced no output)'),
             exitCode: stopReason ? -1 : (code ?? -1),
             durationMs: Date.now() - startTime,
           });

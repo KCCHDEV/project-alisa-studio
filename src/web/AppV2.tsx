@@ -20,7 +20,6 @@ import {
   FileCode2,
   FilePlus2,
   Folder,
-  FolderGit2,
   FolderOpen,
   FolderPlus,
   Gauge,
@@ -65,6 +64,14 @@ import { LiveWebPreview } from './components/LiveWebPreview';
 import { TemplateShowcaseModal } from './components/TemplateShowcaseModal';
 import { OrchestratorView } from './components/OrchestratorView';
 import { WorktreeWorkspace } from './components/WorktreeWorkspace';
+import { isMainOwner, projectSwitchWarning } from './agent-workspace';
+import IntegrationsPanel from './components/IntegrationsPanel';
+import PluginsPanel from './components/PluginsPanel';
+import ProviderEditor from './components/ProviderEditor';
+import { groupModels } from './model-groups';
+import { coreApi, coreAvailable, onTerminalEvent, type IntegrationSummary, type TerminalEvent, type TerminalSessionInfo } from './core-api';
+import { terminalStore } from './terminal-store';
+import { TerminalHost } from './components/TerminalHost.tsx';
 import {
   playChime,
   isSoundEnabled,
@@ -76,6 +83,18 @@ import {
 
 // The frontend is an internal Tauri webview. It is never a standalone browser client.
 const API_BASE = 'http://127.0.0.1:3101';
+
+type SettingsTab = 'providers' | 'claude' | 'plugins' | 'runtime' | 'worktrees' | 'general';
+const SETTINGS_TABS: { id: SettingsTab; label: string; detail: string }[] = [
+  { id: 'providers', label: 'Providers', detail: 'OpenAI-compatible endpoints and model routes · saved in app data with recovery copies' },
+  { id: 'claude', label: 'Claude Code', detail: 'Route Claude Code through OmniRoute or another provider, for this project only' },
+  { id: 'plugins', label: 'Skills & plugins', detail: 'Install skills and Claude Code plugins, then switch them on for this project' },
+  { id: 'runtime', label: 'Runtime', detail: 'Run this project in a Docker/Podman sandbox or a WSL Linux VM' },
+  { id: 'worktrees', label: 'Worktrees', detail: 'Files and scripts every new agent worktree of this project gets' },
+  { id: 'general', label: 'General', detail: 'Project folder, execution safety, bundled capabilities and sound' },
+];
+
+type TerminalKind = 'local' | 'sandbox' | 'ssh';
 
 type FileNode = {
   name: string;
@@ -93,6 +112,7 @@ type ProviderProfile = {
   isPreset?: boolean;
   hasKey?: boolean;
   apiKeyMasked?: string;
+  fallbackModels?: string[];
 };
 
 type ProviderModelsResponse = {
@@ -174,14 +194,19 @@ type ActivityEntry = {
 
 type TerminalSessionView = {
   id: string;
-  kind: 'local' | 'ssh';
+  kind: 'local' | 'ssh' | 'exec';
+  /** Sandbox/WSL shells carry a display label. */
+  label?: string;
+  /** `claude` typed in this shell is routed through Alisa. */
+  claudeRouted?: boolean;
+  /** The shell echoes typed lines itself, so the panel does not. */
+  echoesInput?: boolean;
   cwd?: string;
   host?: string;
   username?: string;
   port?: number;
   startedAt: number;
   status: 'connecting' | 'connected' | 'exited' | 'error';
-  output: string;
 };
 
 type GitState = {
@@ -365,16 +390,6 @@ function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-function terminalTextForDisplay(value: string) {
-  return value
-    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, '')
-    .replace(/\u001bP[\s\S]*?\u001b\\/g, '')
-    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
-    .replace(/\u001b[()][0-2A-Z]/g, '')
-    .replace(/\u001b./g, '')
-    .replace(/\r/g, '');
-}
-
 function IconButton(props: {
   label: string;
   onClick: () => void;
@@ -399,67 +414,62 @@ function IconButton(props: {
 
 type SshDraft = { host: string; username: string; port: string; identityFile: string; remoteCwd: string };
 
+function terminalSessionName(session: TerminalSessionView) {
+  if (session.kind === 'ssh') return `${session.username}@${session.host}`;
+  if (session.kind === 'exec') return session.label || 'sandbox';
+  return 'local';
+}
+
 function TerminalPanel(props: {
+  /** The Rust core that hosts the shells is reachable. */
   connected: boolean;
+  /** A start request in flight (a sandbox may be created first). */
+  starting: TerminalKind | null;
   workspaceDir: string;
-  preferredKind: 'local' | 'ssh';
+  preferredKind: TerminalKind;
   sessions: TerminalSessionView[];
   activeSessionId: string;
   error: string;
-  onStart: (kind: 'local' | 'ssh', ssh: SshDraft) => void;
+  /** Label of the project's Docker/Podman/WSL runtime, or null when it has none. */
+  sandboxLabel: string | null;
+  /** `claude` in local shells is routed through Alisa for this project. */
+  claudeRoute: string | null;
+  onStart: (kind: TerminalKind, ssh: SshDraft) => void;
   onSelect: (sessionId: string) => void;
   onStop: (sessionId: string) => void;
   onClear: (sessionId: string) => void;
-  onSend: (sessionId: string, input: string) => void;
+  onLaunchClaude: () => void;
+  onOpenRuntimeSettings: () => void;
   onClose: () => void;
 }) {
-  const [kind, setKind] = useState<'local' | 'ssh'>('local');
+  const [kind, setKind] = useState<TerminalKind>('local');
   const [ssh, setSsh] = useState<SshDraft>({ host: '', username: '', port: '22', identityFile: '', remoteCwd: '' });
-  const [input, setInput] = useState('');
-  const outputRef = useRef<HTMLPreElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
   const active = props.sessions.find(session => session.id === props.activeSessionId);
 
   useEffect(() => setKind(props.preferredKind), [props.preferredKind]);
-  useEffect(() => setInput(''), [props.activeSessionId]);
 
   // Auto-start a local terminal session if drawer opens with zero sessions
   useEffect(() => {
-    if (props.connected && props.sessions.length === 0) {
+    // `starting` is read but not a dependency: a failed start must not retry in a loop.
+    if (props.connected && props.sessions.length === 0 && props.starting === null) {
       props.onStart('local', ssh);
     }
   }, [props.connected, props.sessions.length]);
-
-  // Auto-scroll output on updates
-  useEffect(() => {
-    if (outputRef.current) {
-      outputRef.current.scrollTop = outputRef.current.scrollHeight;
-    }
-  }, [active?.output]);
-
-  // Focus input when session is ready
-  useEffect(() => {
-    if (active && active.status !== 'exited' && active.status !== 'error') {
-      inputRef.current?.focus();
-    }
-  }, [active?.id, active?.status]);
-
-  const send = () => {
-    if (!active || !input.trim()) return;
-    props.onSend(active.id, input + '\n');
-    setInput('');
-  };
 
   return (
     <section className="terminal-drawer alisa-surface-enter absolute inset-x-3 bottom-3 z-[35] flex h-[min(500px,65vh)] min-h-[300px] flex-col overflow-hidden border border-[#292929] bg-[#050505]" aria-label="Integrated terminal">
       <div className="flex h-10 shrink-0 items-center gap-2 border-b border-[#1a1a1a] px-3 text-[11px]">
         <Terminal className="h-3.5 w-3.5 text-[#8da4c6]" />
         <span className="text-[#f2f2f2] font-medium">Terminal</span>
-        <span className="text-[#555]">local shell + SSH</span>
+        <span className="hidden text-[#555] sm:inline">local · sandbox · SSH</span>
+        {props.claudeRoute && <span className="hidden max-w-[220px] truncate border border-[#26344a] px-1.5 py-0.5 text-[9px] text-[#8da4c6] md:inline" title="claude in these shells is routed through Alisa for this project only">claude → {props.claudeRoute}</span>}
         <div className="ml-auto flex items-center gap-1">
+          <button type="button" onClick={props.onLaunchClaude} className="hidden items-center gap-1 border border-[#303030] px-2 py-1 text-[10px] text-[#c8d5e8] hover:bg-[#111] sm:flex" title="Open an interactive Claude Code window in this project">
+            <Sparkles className="h-3 w-3" /> Claude Code
+          </button>
           {props.sessions.map(session => (
             <button key={session.id} type="button" onClick={() => props.onSelect(session.id)} className={'max-w-[180px] truncate px-2 py-1 font-mono text-[10px] ' + (session.id === props.activeSessionId ? 'bg-[#151515] text-[#f2f2f2]' : 'text-[#666] hover:bg-[#101010] hover:text-[#aaa]')}>
-              {session.kind === 'ssh' ? `${session.username}@${session.host}` : 'local'}
+              {terminalSessionName(session)}
             </button>
           ))}
           <IconButton label="Close terminal" onClick={props.onClose}><X className="h-3.5 w-3.5" /></IconButton>
@@ -469,12 +479,28 @@ function TerminalPanel(props: {
         <aside className="w-[235px] shrink-0 overflow-y-auto border-r border-[#1a1a1a] p-3 max-sm:w-[190px]">
           <div className="mb-2 text-[10px] uppercase tracking-[0.16em] text-[#555]">New connection</div>
           <div className="mb-3 flex border-b border-[#1a1a1a]">
-            {(['local', 'ssh'] as const).map(option => <button key={option} type="button" onClick={() => setKind(option)} className={'flex-1 border-b px-2 py-1.5 text-[10px] uppercase tracking-[0.12em] ' + (kind === option ? 'border-[#8da4c6] text-[#f2f2f2]' : 'border-transparent text-[#666] hover:text-[#aaa]')}>{option}</button>)}
+            {(['local', 'sandbox', 'ssh'] as const).map(option => <button key={option} type="button" onClick={() => setKind(option)} className={'flex-1 border-b px-1 py-1.5 text-[10px] uppercase tracking-[0.1em] ' + (kind === option ? 'border-[#8da4c6] text-[#f2f2f2]' : 'border-transparent text-[#666] hover:text-[#aaa]')}>{option}</button>)}
           </div>
           {kind === 'local' ? (
             <div className="mb-3 border-l border-[#26344a] pl-2 text-[10px] leading-5 text-[#666]">
               <div className="text-[#999]">Workspace shell</div>
               <div className="truncate" title={props.workspaceDir}>{shortPath(props.workspaceDir, 30)}</div>
+              {props.claudeRoute && <div className="text-[#8da4c6]">claude → {props.claudeRoute}</div>}
+            </div>
+          ) : kind === 'sandbox' ? (
+            <div className="mb-3 border-l border-[#26344a] pl-2 text-[10px] leading-5 text-[#666]">
+              {props.sandboxLabel ? (
+                <>
+                  <div className="text-[#999]">Project runtime</div>
+                  <div className="truncate" title={props.sandboxLabel}>{props.sandboxLabel}</div>
+                  <div className="text-[9px] text-[#555]">Folder mounted at /workspace. The sandbox starts (or is created) when you open the shell.</div>
+                </>
+              ) : (
+                <>
+                  <div className="text-[#999]">No sandbox for this project</div>
+                  <button type="button" onClick={props.onOpenRuntimeSettings} className="text-[#8da4c6] hover:text-[#c8d5e8]">Set up Docker, Podman or WSL →</button>
+                </>
+              )}
             </div>
           ) : (
             <div className="mb-3 space-y-2">
@@ -485,14 +511,14 @@ function TerminalPanel(props: {
               <div className="text-[9px] leading-4 text-[#555]">Password and host-key prompts stay inside the terminal. Credentials are not saved.</div>
             </div>
           )}
-          <button type="button" onClick={() => props.onStart(kind, ssh)} disabled={!props.connected || (kind === 'ssh' && (!ssh.host.trim() || !ssh.username.trim()))} className="flex w-full items-center justify-center gap-1.5 border border-[#303030] px-2 py-2 text-[10px] text-[#c8d5e8] hover:bg-[#111] disabled:cursor-not-allowed disabled:opacity-40"><Plus className="h-3 w-3" /> Start {kind === 'ssh' ? 'SSH' : 'local shell'}</button>
+          <button type="button" onClick={() => props.onStart(kind, ssh)} disabled={!props.connected || props.starting !== null || (kind === 'ssh' && (!ssh.host.trim() || !ssh.username.trim())) || (kind === 'sandbox' && !props.sandboxLabel)} className="flex w-full items-center justify-center gap-1.5 border border-[#303030] px-2 py-2 text-[10px] text-[#c8d5e8] hover:bg-[#111] disabled:cursor-not-allowed disabled:opacity-40">{props.starting === kind ? <><Loader2 className="h-3 w-3 alisa-spinner" /> {kind === 'sandbox' ? 'Starting sandbox…' : 'Starting…'}</> : <><Plus className="h-3 w-3" /> Start {kind === 'ssh' ? 'SSH' : kind === 'sandbox' ? 'sandbox shell' : 'local shell'}</>}</button>
           {props.error && <div className="mt-3 border-l border-[#9f4f4f] pl-2 text-[10px] leading-5 text-[#d98a8a]">{props.error}</div>}
           <div className="mt-5 border-t border-[#1a1a1a] pt-3">
             <div className="mb-2 text-[10px] uppercase tracking-[0.16em] text-[#555]">Sessions · {props.sessions.length}</div>
             <div className="space-y-0.5">
               {props.sessions.map(session => <button key={session.id} type="button" onClick={() => props.onSelect(session.id)} className={'flex w-full items-center gap-2 px-2 py-1.5 text-left text-[10px] ' + (session.id === props.activeSessionId ? 'bg-[#151515] text-[#f2f2f2]' : 'text-[#777] hover:bg-[#101010] hover:text-[#aaa]')}>
                 <span className={'terminal-status ' + (session.status === 'connected' ? 'terminal-success' : session.status === 'error' ? 'terminal-error' : session.status === 'connecting' ? 'terminal-running' : 'text-[#555]')}>{session.status === 'connected' ? '●' : session.status === 'error' ? '×' : session.status === 'connecting' ? '◐' : '○'}</span>
-                <span className="min-w-0 flex-1 truncate">{session.kind === 'ssh' ? `${session.username}@${session.host}` : 'local shell'}</span>
+                <span className="min-w-0 flex-1 truncate">{session.kind === 'local' ? 'local shell' : terminalSessionName(session)}{session.claudeRouted ? ' · claude→alisa' : ''}</span>
                 <span className="text-[9px] text-[#555]">{session.status}</span>
               </button>)}
               {!props.sessions.length && <div className="px-2 py-2 text-[10px] leading-5 text-[#555]">No terminal sessions yet.</div>}
@@ -502,9 +528,11 @@ function TerminalPanel(props: {
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="flex h-8 shrink-0 items-center gap-2 border-b border-[#1a1a1a] px-3 text-[10px] text-[#666]">
             <span className="text-[#444]">cwd</span><span className="min-w-0 truncate text-[#888]">{active?.cwd || (active ? 'connecting…' : 'select a session')}</span>
-            {active && <><span className="text-[#333]">·</span><span className="text-[#555]">{active.kind === 'ssh' ? 'remote' : 'local'}</span><button type="button" onClick={() => props.onClear(active.id)} className="ml-auto text-[#555] hover:text-[#aaa]">clear</button><button type="button" onClick={() => props.onStop(active.id)} disabled={active.status === 'exited'} className="text-[#9b6f6f] hover:text-[#d98a8a] disabled:opacity-30">stop</button></>}
+            {active && <><span className="text-[#333]">·</span><span className="text-[#555]">{active.kind === 'ssh' ? 'remote' : active.kind === 'exec' ? 'sandbox' : 'local'}</span><button type="button" onClick={() => props.onClear(active.id)} className="ml-auto text-[#555] hover:text-[#aaa]">clear</button><button type="button" onClick={() => props.onStop(active.id)} disabled={active.status === 'exited'} className="text-[#9b6f6f] hover:text-[#d98a8a] disabled:opacity-30">stop</button></>}
           </div>
-          <pre ref={outputRef} className="terminal-drawer-output min-h-0 flex-1 overflow-auto px-3 py-3 font-mono text-[11px] leading-5 text-[#b8b8b8]">{active ? (terminalTextForDisplay(active.output) || (active.status === 'connecting' ? 'Connecting to shell…' : '(no output)')) : 'Starting local shell...'}</pre>
+          {active
+            ? <TerminalHost key={active.id} sessionId={active.id} className="terminal-drawer-output min-h-0 flex-1 px-2 pt-2" />
+            : <div className="terminal-drawer-output min-h-0 flex-1 px-3 py-3 font-mono text-[11px] leading-5 text-[#555]">Starting local shell…</div>}
 
           {active && (active.status === 'exited' || active.status === 'error') && (
             <div className="flex items-center justify-between border-t border-rose-500/20 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300">
@@ -519,26 +547,6 @@ function TerminalPanel(props: {
             </div>
           )}
 
-          <form onSubmit={event => { event.preventDefault(); send(); }} className="flex shrink-0 items-center gap-2 border-t border-[#1a1a1a] px-3 py-2">
-            <span className="text-[#8da4c6] font-mono text-sm font-bold">›</span>
-            <input
-              ref={inputRef}
-              value={input}
-              onChange={event => setInput(event.target.value)}
-              onKeyDown={event => {
-                if (event.ctrlKey && event.key.toLowerCase() === 'c' && active) {
-                  event.preventDefault();
-                  props.onSend(active.id, '\u0003');
-                  setInput('');
-                }
-              }}
-              disabled={!active || active.status === 'exited' || active.status === 'error'}
-              placeholder={active ? (active.status === 'exited' ? 'Session exited · click Restart Shell above' : 'type a command · Enter · Ctrl+C to interrupt') : 'Starting shell session…'}
-              className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-[#f2f2f2] outline-none placeholder:text-[#444] disabled:cursor-not-allowed"
-              autoComplete="off"
-            />
-            <button type="submit" disabled={!active || !input.trim() || active.status === 'exited' || active.status === 'error'} className="border border-[#303030] px-2.5 py-1 text-[10px] text-[#999] hover:bg-[#111] hover:text-[#f2f2f2] disabled:opacity-30 transition">send</button>
-          </form>
         </div>
       </div>
     </section>
@@ -1258,7 +1266,6 @@ export default function AppV2() {
   const [webPreviewOpen, setWebPreviewOpen] = useState(() => typeof window !== 'undefined' && window.location.search.includes('modal=preview'));
   const [templateModalOpen, setTemplateModalOpen] = useState(() => typeof window !== 'undefined' && window.location.search.includes('modal=templates'));
   const [orchestratorOpen, setOrchestratorOpen] = useState(false);
-  const [worktreeMode, setWorktreeMode] = useState(false);
   const [worktreeNotice, setWorktreeNotice] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
   const [selectedFile, setSelectedFile] = useState('');
@@ -1271,12 +1278,15 @@ export default function AppV2() {
   const [terminalOutput, setTerminalOutput] = useState('');
   const [terminalRunning, setTerminalRunning] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(() => typeof window !== 'undefined' && window.location.search.includes('terminal=1'));
-  const [terminalPreferredKind, setTerminalPreferredKind] = useState<'local' | 'ssh'>('local');
+  const [terminalPreferredKind, setTerminalPreferredKind] = useState<TerminalKind>('local');
   const [terminalSessions, setTerminalSessions] = useState<TerminalSessionView[]>([]);
   const [activeTerminalSessionId, setActiveTerminalSessionId] = useState('');
   const [terminalError, setTerminalError] = useState('');
+  const [terminalStarting, setTerminalStarting] = useState<TerminalKind | null>(null);
   const [showProjectMenu, setShowProjectMenu] = useState(false);
   const [showSettings, setShowSettings] = useState(() => typeof window !== 'undefined' && window.location.search.includes('modal=settings'));
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('providers');
+  const [integrationSummary, setIntegrationSummary] = useState<IntegrationSummary | null>(null);
   const [settingsProviderId, setSettingsProviderId] = useState('');
   const [providerName, setProviderName] = useState('');
   const [providerBaseURL, setProviderBaseURL] = useState('');
@@ -1307,8 +1317,6 @@ export default function AppV2() {
   const streamPendingRef = useRef({ content: '', thought: '' });
   const streamPaintFrameRef = useRef<number | null>(null);
   const autoScrollFrameRef = useRef<number | null>(null);
-  const terminalOutputPendingRef = useRef<Record<string, string>>({});
-  const terminalPaintFrameRef = useRef<number | null>(null);
   const fileRefreshTimerRef = useRef<number | null>(null);
   const workspaceTransitionTimerRef = useRef<number | null>(null);
   const workspaceTransitionExitTimerRef = useRef<number | null>(null);
@@ -1336,7 +1344,6 @@ export default function AppV2() {
   }, []);
 
   useEffect(() => () => {
-    if (terminalPaintFrameRef.current !== null) window.cancelAnimationFrame(terminalPaintFrameRef.current);
     if (fileRefreshTimerRef.current !== null) window.clearTimeout(fileRefreshTimerRef.current);
     if (workspaceTransitionTimerRef.current !== null) window.clearTimeout(workspaceTransitionTimerRef.current);
     if (workspaceTransitionExitTimerRef.current !== null) window.clearTimeout(workspaceTransitionExitTimerRef.current);
@@ -1361,22 +1368,6 @@ export default function AppV2() {
     streamPendingRef.current = { content: '', thought: '' };
     setStreamingContent('');
     setStreamingThought('');
-  }, []);
-
-  const queueTerminalOutput = useCallback((sessionId: string, value: string) => {
-    if (!value) return;
-    terminalOutputPendingRef.current[sessionId] = (terminalOutputPendingRef.current[sessionId] || '') + value;
-    if (terminalPaintFrameRef.current !== null) return;
-    terminalPaintFrameRef.current = window.requestAnimationFrame(() => {
-      const pending = terminalOutputPendingRef.current;
-      terminalOutputPendingRef.current = {};
-      terminalPaintFrameRef.current = null;
-      setTerminalSessions(previous => previous.map(session => {
-        const append = pending[session.id];
-        if (!append) return session;
-        return { ...session, status: session.status === 'connecting' ? 'connected' : session.status, output: (session.output + append).slice(-180_000) };
-      }));
-    });
   }, []);
 
   const addActivity = useCallback((entry: Omit<ActivityEntry, 'id' | 'timestamp'>) => {
@@ -1518,42 +1509,90 @@ export default function AppV2() {
     }
   }, [resetStreaming]);
 
-  const handleServerEvent = useCallback((data: any) => {
+  // Integrated-terminal shells live in the Rust core (src-tauri/crates/alisa-core
+  // /src/terminal.rs), so they survive backend restarts and webview reloads.
+  // This view owns the sessions it opened with owner `studio`.
+  const studioTerminalIdsRef = useRef<Set<string>>(new Set());
+
+  const adoptTerminal = useCallback((info: TerminalSessionInfo) => {
+    studioTerminalIdsRef.current.add(info.id);
+    const session: TerminalSessionView = {
+      id: info.id,
+      kind: info.kind,
+      label: info.label ?? undefined,
+      claudeRouted: info.claudeRouted === true,
+      echoesInput: info.echoesInput === true,
+      cwd: info.cwd ?? undefined,
+      host: info.host ?? undefined,
+      username: info.username ?? undefined,
+      port: info.port ?? undefined,
+      startedAt: info.startedAt || Date.now(),
+      status: 'connected',
+    };
+    setTerminalSessions(previous => [...previous.filter(item => item.id !== session.id), session]);
+    setActiveTerminalSessionId(session.id);
+    return session;
+  }, []);
+
+  const handleTerminalEvent = useCallback((data: TerminalEvent) => {
     if (data.type === 'terminal_started') {
-      const session: TerminalSessionView = {
-        id: String(data.id),
-        kind: data.kind === 'ssh' ? 'ssh' : 'local',
-        cwd: typeof data.cwd === 'string' ? data.cwd : undefined,
-        host: typeof data.host === 'string' ? data.host : undefined,
-        username: typeof data.username === 'string' ? data.username : undefined,
-        port: Number.isFinite(Number(data.port)) ? Number(data.port) : undefined,
-        startedAt: Number(data.startedAt) || Date.now(),
-        status: 'connected',
-        output: '',
-      };
-      setTerminalSessions(previous => [...previous.filter(item => item.id !== session.id), session]);
-      setActiveTerminalSessionId(session.id);
+      if (data.owner !== 'studio') return;
+      const session = adoptTerminal(data);
       setTerminalError('');
-      addActivity({ kind: 'system', label: session.kind === 'ssh' ? 'SSH terminal connected' : 'Local terminal started', detail: session.kind === 'ssh' ? `${session.username}@${session.host}:${session.port}` : session.cwd });
+      addActivity({ kind: 'system', label: session.kind === 'ssh' ? 'SSH terminal connected' : session.kind === 'exec' ? `Sandbox terminal started · ${session.label || 'runtime'}` : 'Local terminal started', detail: session.kind === 'ssh' ? `${session.username}@${session.host}:${session.port}` : session.cwd });
       return;
     }
-    if (data.type === 'terminal_output') {
-      queueTerminalOutput(String(data.sessionId || ''), String(data.data || ''));
-      return;
-    }
+    if (!studioTerminalIdsRef.current.has(data.sessionId)) return;
+    // Output and status are drawn by the session's screen (terminal-store).
+    if (data.type === 'terminal_output' || data.type === 'terminal_status') return;
+    studioTerminalIdsRef.current.delete(data.sessionId);
     if (data.type === 'terminal_exit') {
-      const sessionId = String(data.sessionId || '');
-      setTerminalSessions(previous => previous.map(session => session.id === sessionId ? { ...session, status: 'exited' } : session));
+      setTerminalSessions(previous => previous.map(session => session.id === data.sessionId ? { ...session, status: 'exited' } : session));
       addActivity({ kind: 'system', label: 'Terminal exited', detail: data.reason || `exit ${String(data.code ?? data.signal ?? 0)}` });
       return;
     }
-    if (data.type === 'terminal_error') {
-      const sessionId = String(data.sessionId || '');
-      setTerminalSessions(previous => previous.map(session => session.id === sessionId ? { ...session, status: 'error' } : session));
-      setTerminalError(data.message || 'Terminal process failed');
-      notify(data.message || 'Terminal process failed');
-      return;
-    }
+    setTerminalSessions(previous => previous.map(session => session.id === data.sessionId ? { ...session, status: 'error' } : session));
+    setTerminalError(data.message || 'Terminal process failed');
+    notify(data.message || 'Terminal process failed');
+  }, [adoptTerminal, addActivity, notify]);
+
+  useEffect(() => {
+    if (!coreAvailable()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void terminalStore.init();
+    void onTerminalEvent(handleTerminalEvent).then(stop => {
+      if (disposed) stop();
+      else unlisten = stop;
+    });
+    // Shells keep running across a webview reload; bring ours back.
+    void coreApi.terminalList()
+      .then(list => {
+        if (!disposed) list.filter(snapshot => snapshot.owner === 'studio').forEach(snapshot => adoptTerminal(snapshot));
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [handleTerminalEvent, adoptTerminal]);
+
+  // Agent tabs (Claude Code, Codex… in a PTY) say when they need you or have
+  // finished, from whichever view is open, unless you are looking at them.
+  // (In the background the Rust shell also flashes the taskbar button.)
+  useEffect(() => {
+    if (!coreAvailable()) return;
+    return terminalStore.onStatus((entry, previous) => {
+      if (!entry.info.agent || terminalStore.isVisible(entry.id)) return;
+      const agent = entry.info.label ?? entry.info.agent;
+      const folder = isMainOwner(entry.info.owner) ? 'main workspace' : entry.info.cwd?.split(/[\\/]/).filter(Boolean).at(-1);
+      const where = folder ? ` · ${folder}` : '';
+      if (entry.status === 'attention') notify(`${agent} needs your input${where}`);
+      else if (entry.status === 'idle' && previous === 'working') notify(`${agent} finished${where}`);
+    });
+  }, [notify]);
+
+  const handleServerEvent = useCallback((data: any) => {
     if (data.type === 'task_state') {
       setStatus(data.status || 'idle');
       setStatusDetail(data.detail || (data.status === 'idle' ? 'Ready' : statusLabel(data.status, true)));
@@ -1575,7 +1614,12 @@ export default function AppV2() {
     }
     if (data.type === 'retry_attempt') {
       resetStreaming();
-      addActivity({ kind: 'status', label: `OmniRoute retry ${data.attempt}/${data.maxRetries}`, detail: data.error });
+      if (data.switchedTo) {
+        addActivity({ kind: 'status', label: `🔀 Switched to ${data.switchedTo}`, detail: `${data.model || 'The model'} failed: ${data.error}` });
+        notify(`${data.model || 'The model'} failed · switched to ${data.switchedTo}`);
+      } else {
+        addActivity({ kind: 'status', label: `OmniRoute retry ${data.attempt}/${data.maxRetries}`, detail: data.error });
+      }
       return;
     }
     if (data.type === 'supervisor_intervention') {
@@ -1689,7 +1733,7 @@ export default function AppV2() {
       addActivity({ kind: 'error', label: 'Error', detail: data.message });
       notify(data.message || 'Request failed');
     }
-  }, [addActivity, loadSession, notify, queueStreamingPaint, queueTerminalOutput, resetStreaming, scheduleFilesRefresh]);
+  }, [addActivity, loadSession, notify, queueStreamingPaint, resetStreaming, scheduleFilesRefresh]);
 
   useEffect(() => {
     let disposed = false;
@@ -1779,11 +1823,10 @@ export default function AppV2() {
     const known = modelCatalog[activeProviderId] || [];
     return model && !known.includes(model) ? [model, ...known] : known;
   }, [activeProviderId, model, modelCatalog]);
-  const visibleModelOptions = useMemo(() => {
-    const query = modelMenuQuery.trim().toLowerCase();
-    if (!query) return activeModelOptions;
-    return activeModelOptions.filter(option => option.toLowerCase().includes(query));
-  }, [activeModelOptions, modelMenuQuery]);
+  /** The model menu: by what a model is good for, every word of the search matching. */
+  const visibleModelGroups = useMemo(() => groupModels(activeModelOptions, modelMenuQuery.trim()), [activeModelOptions, modelMenuQuery]);
+  const visibleModelOptions = useMemo(() => visibleModelGroups.flatMap(group => group.models), [visibleModelGroups]);
+  const activeFallbacks = activeProvider?.fallbackModels ?? [];
   const settingsModelOptions = useMemo(() => Array.from(new Set([
     ...(modelCatalog[settingsProviderId] || []),
     ...providerTestModels,
@@ -2157,46 +2200,48 @@ export default function AppV2() {
     } finally { setTerminalRunning(false); }
   };
 
-  const sendTerminalMessage = (message: Record<string, unknown>) => {
-    if (wsRef.current?.readyState !== WebSocket.OPEN) {
-      setTerminalError('Backend is offline. Reconnect before opening a terminal.');
-      return false;
-    }
-    wsRef.current.send(JSON.stringify(message));
-    return true;
-  };
-
-  const startTerminal = (kind: 'local' | 'ssh', ssh: SshDraft) => {
+  const startTerminal = async (kind: TerminalKind, ssh: SshDraft) => {
     setTerminalOpen(true);
     setTerminalError('');
-    if (kind === 'ssh') {
-      sendTerminalMessage({
-        type: 'terminal_start',
-        target: 'ssh',
-        host: ssh.host.trim(),
-        username: ssh.username.trim(),
-        port: Number.parseInt(ssh.port, 10) || 22,
-        identityFile: ssh.identityFile.trim() || undefined,
-        remoteCwd: ssh.remoteCwd.trim() || undefined,
-      });
+    if (!coreAvailable()) {
+      setTerminalError('The integrated terminal runs in the Alisa desktop app.');
       return;
     }
-    sendTerminalMessage({ type: 'terminal_start', target: 'local', workdir: workspaceRef.current });
-  };
-
-  const sendTerminalInput = (sessionId: string, data: string) => {
-    if (!data) return;
-    const isInterrupt = data.startsWith('\u0003');
-    queueTerminalOutput(sessionId, isInterrupt ? '^C\n' : `› ${data}`);
-    sendTerminalMessage({ type: 'terminal_input', sessionId, data });
+    const project = workspaceRef.current || workspaceDir;
+    setTerminalStarting(kind);
+    try {
+      // The session normally appears through its `terminal_started` event; the
+      // reply covers a listener that was not subscribed yet.
+      // A real terminal (PTY) rendered by xterm.js: colours, line editing and
+      // full-screen programs work, and Ctrl+C reaches the running command.
+      const size = { pty: true, cols: 120, rows: 28 };
+      const entry = await terminalStore.start(kind === 'ssh'
+        ? {
+          project,
+          target: 'ssh',
+          owner: 'studio',
+          host: ssh.host.trim(),
+          username: ssh.username.trim(),
+          port: Number.parseInt(ssh.port, 10) || 22,
+          identityFile: ssh.identityFile.trim() || undefined,
+          remoteCwd: ssh.remoteCwd.trim() || undefined,
+          ...size,
+        }
+        : { project, target: kind, owner: 'studio', workdir: kind === 'local' ? project : undefined, ...size });
+      if (!studioTerminalIdsRef.current.has(entry.id)) adoptTerminal(entry.info);
+    } catch (error) {
+      setTerminalError(errorText(error));
+    } finally {
+      setTerminalStarting(null);
+    }
   };
 
   const stopTerminal = (sessionId: string) => {
-    sendTerminalMessage({ type: 'terminal_stop', sessionId });
+    void coreApi.terminalStop(sessionId).catch(error => setTerminalError(errorText(error)));
   };
 
   const clearTerminal = (sessionId: string) => {
-    setTerminalSessions(previous => previous.map(session => session.id === sessionId ? { ...session, output: '' } : session));
+    terminalStore.clear(sessionId);
   };
 
   const switchProvider = async (providerId: string) => {
@@ -2256,12 +2301,20 @@ export default function AppV2() {
     try {
       const nextPath = selected || await window.desktopAPI?.openFolderPicker?.();
       if (!nextPath) return;
+      // The switch closes this project's agent terminals: every way to it (the
+      // rail, the Alisa tab's project menu, recent projects) asks first.
+      const warning = nextPath !== workspaceDir ? projectSwitchWarning(terminalStore.getSnapshot()) : null;
+      if (warning && !window.confirm(warning)) {
+        setShowProjectMenu(false);
+        return;
+      }
       if (workspaceTransitionTimerRef.current !== null) window.clearTimeout(workspaceTransitionTimerRef.current);
       if (workspaceTransitionExitTimerRef.current !== null) window.clearTimeout(workspaceTransitionExitTimerRef.current);
       setWorkspaceTransition({ path: nextPath, stage: 'opening' });
       setShowProjectMenu(false);
       setStatusDetail('Opening project…');
-      terminalSessions.forEach(session => sendTerminalMessage({ type: 'terminal_stop', sessionId: session.id }));
+      terminalSessions.forEach(session => { void coreApi.terminalStop(session.id).catch(() => undefined); });
+      studioTerminalIdsRef.current.clear();
       setTerminalSessions([]);
       setActiveTerminalSessionId('');
       setSelectedFile('');
@@ -2291,8 +2344,40 @@ export default function AppV2() {
     }
   };
 
+  const loadIntegrationSummary = useCallback(async () => {
+    try {
+      setIntegrationSummary(await api<IntegrationSummary>('/api/integrations'));
+    } catch {
+      setIntegrationSummary(null);
+    }
+  }, []);
+
+  // The Rust core may publish its hand-off after the backend connects, so the
+  // summary is refreshed on reconnect, project switch and when panels close.
+  useEffect(() => {
+    if (connected) void loadIntegrationSummary();
+  }, [connected, workspaceDir, showSettings, terminalOpen, loadIntegrationSummary]);
+
+  const launchClaudeCode = async () => {
+    if (!coreAvailable()) {
+      notify('Open Claude Code from the Alisa desktop app');
+      return;
+    }
+    try {
+      notify(await coreApi.launchClaudeCode(workspaceRef.current || workspaceDir));
+    } catch (error) {
+      notify(errorText(error));
+    }
+  };
+
+  const openSettingsTab = (tab: SettingsTab) => {
+    openSettings();
+    setSettingsTab(tab);
+  };
+
   const openSettings = (providerId = activeProviderId) => {
     const selected = providers.find(provider => provider.id === providerId) || activeProvider;
+    setSettingsTab('providers');
     setSettingsProviderId(selected?.id || '');
     setProviderName(selected?.name || '');
     setProviderBaseURL(selected?.baseURL || '');
@@ -2404,7 +2489,11 @@ export default function AppV2() {
 
   useEffect(() => {
     const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && ['p', 'k'].includes(event.key.toLowerCase())) {
+      // The studio is the Alisa tab: on the other tabs its keys belong to the
+      // agents' terminals (Ctrl+P, Ctrl+K… mean something there).
+      const studio = document.querySelector<HTMLElement>('[data-alisa-studio]');
+      if (!commandPaletteOpen && (!studio || studio.offsetParent === null)) return;
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && ['p', 'k'].includes(event.key.toLowerCase())) {
         event.preventDefault();
         setCommandPaletteOpen(true);
         setCommandQuery('');
@@ -2480,28 +2569,19 @@ export default function AppV2() {
 
   return (
     <div className="alisa-shell relative flex h-full min-h-0 flex-col overflow-hidden bg-[#0b0d12] text-slate-200">
-      {worktreeMode ? (
-        <WorktreeWorkspace
-          yoloMode={yoloMode}
-          yoloSaving={yoloSaving}
-          onToggleYolo={() => void toggleYolo()}
-          sessionId={sessionId}
-          model={model}
-          onClose={() => setWorktreeMode(false)}
-          onNotice={message => { setWorktreeNotice(message); setTimeout(() => setWorktreeNotice(''), 4000); }}
-        />
-      ) : orchestratorOpen ? (
-        <OrchestratorView
-          sessionId={sessionId}
-          model={model}
-          onClose={() => setOrchestratorOpen(false)}
-        />
-      ) : null}
-      {worktreeNotice && worktreeMode && (
-        <div className="pointer-events-none fixed bottom-10 left-1/2 z-50 -translate-x-1/2 rounded-xl border border-white/10 bg-[#171b25]/95 px-4 py-2 text-[11px] text-slate-200 shadow-2xl">
-          {worktreeNotice}
-        </div>
-      )}
+      <WorktreeWorkspace
+        key={workspaceDir}
+        yoloMode={yoloMode}
+        yoloSaving={yoloSaving}
+        onToggleYolo={() => void toggleYolo()}
+        sessionId={sessionId}
+        model={model}
+        workspaceDir={workspaceDir}
+        onNotice={message => { setWorktreeNotice(message); setTimeout(() => setWorktreeNotice(''), 6000); }}
+        onOpenProject={path => void chooseWorkspace(path)}
+        onOpenSettings={() => openSettings()}
+        alisaView={(
+      <div className="flex min-h-0 flex-1 flex-col" data-alisa-studio>
       <header className="alisa-topbar relative z-20 flex h-14 shrink-0 items-center justify-between border-b border-white/[0.08] px-3 md:px-5">
         <div className="flex min-w-0 items-center gap-2">
           <IconButton label="Toggle chats panel" onClick={() => setSidebarOpen(value => !value)}><PanelLeft className="h-4 w-4" /></IconButton>
@@ -2588,23 +2668,29 @@ export default function AppV2() {
                     <span className="uppercase tracking-[0.14em]">OmniRouter models</span>
                     <span>{activeModelOptions.length} routes</span>
                   </div>
-                  <div className="max-h-64 overflow-y-auto py-1">
-                    {visibleModelOptions.length ? visibleModelOptions.map(option => (
-                      <button
-                        key={option}
-                        type="button"
-                        role="option"
-                        aria-selected={option === model}
-                        onMouseDown={event => event.preventDefault()}
-                        onClick={() => { setModelMenuOpen(false); setModelMenuQuery(''); void commitModel(option); }}
-                        className={'flex w-full items-center gap-2 px-2 py-1.5 text-left font-mono text-[11px] transition ' + (option === model ? 'bg-[#151515] text-[#f2f2f2]' : 'text-[#999] hover:bg-[#111] hover:text-[#f2f2f2]')}
-                      >
-                        <span className={'terminal-status ' + (option === model ? 'terminal-success' : 'text-[#444]')}>{option === model ? '✓' : '·'}</span>
-                        <span className="min-w-0 flex-1 truncate">{option}</span>
-                      </button>
+                  <div className="max-h-72 overflow-y-auto py-1">
+                    {visibleModelOptions.length ? visibleModelGroups.map(group => (
+                      <div key={group.id} role="group" aria-label={group.label}>
+                        <div className="sticky top-0 bg-[#080808] px-2 pb-0.5 pt-1.5 text-[9px] uppercase tracking-[0.16em] text-[#555]">{group.label} · {group.models.length}</div>
+                        {group.models.map(option => (
+                          <button
+                            key={option}
+                            type="button"
+                            role="option"
+                            aria-selected={option === model}
+                            onMouseDown={event => event.preventDefault()}
+                            onClick={() => { setModelMenuOpen(false); setModelMenuQuery(''); void commitModel(option); }}
+                            className={'flex w-full items-center gap-2 px-2 py-1.5 text-left font-mono text-[11px] transition ' + (option === model ? 'bg-[#151515] text-[#f2f2f2]' : 'text-[#999] hover:bg-[#111] hover:text-[#f2f2f2]')}
+                          >
+                            <span className={'terminal-status ' + (option === model ? 'terminal-success' : 'text-[#444]')}>{option === model ? '✓' : '·'}</span>
+                            <span className="min-w-0 flex-1 truncate">{option}</span>
+                            {activeFallbacks.includes(option) && <span className="shrink-0 text-[9px] text-[#666]" title="Used when the chosen model fails">fallback {activeFallbacks.indexOf(option) + 1}</span>}
+                          </button>
+                        ))}
+                      </div>
                     )) : <div className="px-2 py-2 text-[11px] text-[#666]">{modelLoading ? 'Loading model routes…' : modelError || 'No matching model route'}</div>}
                   </div>
-                  <div className="border-t border-[#1a1a1a] px-2 py-1.5 text-[10px] text-[#444]">Choose a route or type a custom OmniRouter model ID</div>
+                  <div className="border-t border-[#1a1a1a] px-2 py-1.5 text-[10px] text-[#444]">{activeFallbacks.length ? `If ${model || 'the model'} fails: ${activeFallbacks.join(' → ')}` : 'Type to search · fallbacks are set in Settings → Providers'}</div>
                 </div>
               )}
             </div>
@@ -2631,7 +2717,6 @@ export default function AppV2() {
           <IconButton label="Open integrated terminal · Ctrl/Cmd + `" active={terminalOpen} onClick={() => setTerminalOpen(value => !value)}><Terminal className="h-4 w-4" /></IconButton>
           <IconButton label="Open project files" onClick={() => { setSidebarOpen(true); setSidebarTab('files'); }}><FolderOpen className="h-4 w-4" /></IconButton>
           <IconButton label="Open the agent orchestrator · parallel worktrees" active={orchestratorOpen} onClick={() => setOrchestratorOpen(true)}><Boxes className="h-4 w-4" /></IconButton>
-          <IconButton label="Worktree workspace · projects, agent tabs, terminal" active={worktreeMode} onClick={() => setWorktreeMode(value => !value)}><FolderGit2 className="h-4 w-4" /></IconButton>
           <IconButton label="Provider and workspace settings" onClick={() => openSettings()}><Settings2 className="h-4 w-4" /></IconButton>
           <IconButton label="Toggle inspector" onClick={() => setInspectorOpen(value => !value)}><PanelRight className="h-4 w-4" /></IconButton>
           {!connected ? <WifiOff className="ml-1 h-4 w-4 text-rose-300" /> : <Wifi className="ml-1 h-4 w-4 text-emerald-300" />}
@@ -2952,6 +3037,41 @@ export default function AppV2() {
           )}
         </aside>
       </div>
+      {terminalOpen && <TerminalPanel
+        connected={coreAvailable()}
+        starting={terminalStarting}
+        workspaceDir={workspaceDir}
+        preferredKind={terminalPreferredKind}
+        sessions={terminalSessions}
+        activeSessionId={activeTerminalSessionId}
+        error={terminalError}
+        sandboxLabel={integrationSummary && integrationSummary.runtime.kind !== 'local'
+          ? (integrationSummary.runtime.kind === 'wsl' ? `WSL · ${integrationSummary.runtime.distro || 'distro'}` : `${integrationSummary.runtime.engine} · ${integrationSummary.runtime.container}`)
+          : null}
+        claudeRoute={integrationSummary?.claudeCode?.routed ? integrationSummary.claudeCode.model : null}
+        onLaunchClaude={() => void launchClaudeCode()}
+        onOpenRuntimeSettings={() => openSettingsTab('runtime')}
+        onStart={startTerminal}
+        onSelect={setActiveTerminalSessionId}
+        onStop={stopTerminal}
+        onClear={clearTerminal}
+        onClose={() => setTerminalOpen(false)}
+      />}
+      </div>
+        )}
+      />
+      {orchestratorOpen && (
+        <OrchestratorView
+          sessionId={sessionId}
+          model={model}
+          onClose={() => setOrchestratorOpen(false)}
+        />
+      )}
+      {worktreeNotice && (
+        <div className="pointer-events-none fixed bottom-10 left-1/2 z-50 -translate-x-1/2 rounded-xl border border-white/10 bg-[#171b25]/95 px-4 py-2 text-[11px] text-slate-200 shadow-2xl">
+          {worktreeNotice}
+        </div>
+      )}
 
       {workspaceTransition && <div className={'workspace-transition ' + (workspaceTransition.closing ? 'workspace-transition-exit' : '')} aria-live="polite" aria-label="Opening project">
         <div className="workspace-transition-inner">
@@ -2960,21 +3080,6 @@ export default function AppV2() {
           <div className="workspace-transition-progress"><span /></div>
         </div>
       </div>}
-
-      {terminalOpen && <TerminalPanel
-        connected={connected}
-        workspaceDir={workspaceDir}
-        preferredKind={terminalPreferredKind}
-        sessions={terminalSessions}
-        activeSessionId={activeTerminalSessionId}
-        error={terminalError}
-        onStart={startTerminal}
-        onSelect={setActiveTerminalSessionId}
-        onStop={stopTerminal}
-        onClear={clearTerminal}
-        onSend={sendTerminalInput}
-        onClose={() => setTerminalOpen(false)}
-      />}
 
       {selectedFile && (
         <VscodeEditor
@@ -3010,28 +3115,53 @@ export default function AppV2() {
       {showSettings && (
         <div className="alisa-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <div className="alisa-settings-dialog flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#171b25] shadow-2xl">
-            <div className="flex items-center gap-3 border-b border-white/[0.08] px-5 py-4"><Settings2 className="h-4 w-4 text-sky-200" /><div className="flex-1"><h2 className="text-sm font-semibold text-slate-100">Workspace settings</h2><p className="mt-0.5 text-[10px] text-slate-600">Providers, model endpoint, and active project · saved in app data with recovery copies</p></div><IconButton label="Close settings" onClick={() => setShowSettings(false)}><X className="h-4 w-4" /></IconButton></div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-5">
+            <div className="flex items-center gap-3 border-b border-white/[0.08] px-5 py-4"><Settings2 className="h-4 w-4 text-sky-200" /><div className="flex-1"><h2 className="text-sm font-semibold text-slate-100">Settings</h2><p className="mt-0.5 text-[10px] text-slate-600">{SETTINGS_TABS.find(tab => tab.id === settingsTab)?.detail}</p></div><IconButton label="Close settings" onClick={() => setShowSettings(false)}><X className="h-4 w-4" /></IconButton></div>
+            <div role="tablist" aria-label="Settings sections" className="tab-scroll flex shrink-0 gap-1 overflow-x-auto border-b border-white/[0.08] px-4">
+              {SETTINGS_TABS.map(tab => (
+                <button key={tab.id} type="button" role="tab" aria-selected={settingsTab === tab.id} onClick={() => setSettingsTab(tab.id)} className={'-mb-px flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2.5 text-[11px] transition ' + (settingsTab === tab.id ? 'border-sky-300 text-slate-100' : 'border-transparent text-slate-500 hover:text-slate-300')}>
+                  {tab.label}
+                  {tab.id === 'claude' && integrationSummary?.claudeCode?.routed && <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" />}
+                  {tab.id === 'runtime' && integrationSummary && integrationSummary.runtime.kind !== 'local' && <span className="h-1.5 w-1.5 rounded-full bg-sky-300" />}
+                  {tab.id === 'plugins' && Boolean(integrationSummary?.plugins?.length) && <span className="rounded-full bg-sky-300/15 px-1.5 text-[9px] text-sky-200">{integrationSummary?.plugins?.length}</span>}
+                </button>
+              ))}
+            </div>
+            {/* Keyed by tab so each tab opens scrolled to the top. */}
+            <div key={settingsTab} className="min-h-0 flex-1 overflow-y-auto p-5">
+              {settingsTab === 'providers' && (
               <div className="grid gap-5 md:grid-cols-[190px_1fr]">
                 <div className="space-y-1"><div className="mb-2 text-[10px] uppercase tracking-[0.16em] text-slate-600">Providers</div>{providers.map(provider => <button key={provider.id} type="button" onClick={() => openSettings(provider.id)} className={'flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs ' + (provider.id === settingsProviderId ? 'bg-white/[0.08] text-white' : 'text-slate-500 hover:bg-white/[0.05] hover:text-slate-300')}><span className={'h-1.5 w-1.5 rounded-full ' + (provider.id === activeProviderId ? 'bg-emerald-300' : 'bg-slate-700')} /><span className="min-w-0 flex-1 truncate">{provider.name}</span></button>)}<button type="button" onClick={() => { setSettingsProviderId(''); setProviderName(''); setProviderBaseURL(''); setProviderModel(''); setProviderApiKey(''); setProviderNotice(''); setProviderTestModels([]); }} className="mt-2 flex w-full items-center gap-2 rounded-lg border border-dashed border-white/10 px-2.5 py-2 text-xs text-slate-500 hover:border-sky-200/20 hover:text-slate-200"><Plus className="h-3.5 w-3.5" /> Add provider</button></div>
-                <div className="space-y-4">
-                  <div><label className="mb-1.5 block text-[10px] uppercase tracking-[0.15em] text-slate-600">Name</label><input value={providerName} onChange={event => setProviderName(event.target.value)} placeholder="Local gateway" className="w-full rounded-xl border border-white/[0.09] bg-black/20 px-3 py-2.5 text-xs text-slate-200 outline-none focus:border-sky-200/30" /></div>
-                  <div><label className="mb-1.5 block text-[10px] uppercase tracking-[0.15em] text-slate-600">OpenAI-compatible base URL</label><input value={providerBaseURL} onChange={event => setProviderBaseURL(event.target.value)} placeholder="http://127.0.0.1:10009/v1" className="w-full rounded-xl border border-white/[0.09] bg-black/20 px-3 py-2.5 font-mono text-xs text-slate-200 outline-none focus:border-sky-200/30" /></div>
-                  <div>
-                    <label className="mb-1.5 block text-[10px] uppercase tracking-[0.15em] text-slate-600">Model route</label>
-                    <div className="flex items-center gap-2">
-                      <input list={'settings-model-options-' + (settingsProviderId || 'new')} value={providerModel} onChange={event => setProviderModel(event.target.value)} placeholder="auto/best-coding" className="min-w-0 flex-1 rounded-xl border border-white/[0.09] bg-black/20 px-3 py-2.5 font-mono text-xs text-slate-200 outline-none focus:border-sky-200/30" />
-                      <button type="button" onClick={() => settingsProviderId ? void loadProviderModels(settingsProviderId, true) : void testProvider()} disabled={providerTesting || !providerBaseURL} aria-label="Refresh provider models" title="Refresh provider models" className="rounded-xl border border-white/[0.09] p-2.5 text-slate-500 hover:bg-white/[0.06] hover:text-slate-200 disabled:opacity-40"><RefreshCcw className={'h-3.5 w-3.5 ' + (providerTesting || modelLoading ? 'alisa-spinner' : '')} /></button>
-                    </div>
-                    <datalist id={'settings-model-options-' + (settingsProviderId || 'new')}>
-                      {settingsModelOptions.map(option => <option key={option} value={option} />)}
-                    </datalist>
-                    <div className="mt-1 text-[10px] text-slate-600">{settingsModelOptions.length ? `${settingsModelOptions.length} model routes available · type to filter` : 'Test the connection to discover every model route'}</div>
-                  </div>
-                  <div><label className="mb-1.5 block text-[10px] uppercase tracking-[0.15em] text-slate-600">API key</label><input type="password" value={providerApiKey} onChange={event => setProviderApiKey(event.target.value)} placeholder={providers.find(item => item.id === settingsProviderId)?.apiKeyMasked || 'Leave blank to keep current'} className="w-full rounded-xl border border-white/[0.09] bg-black/20 px-3 py-2.5 font-mono text-xs text-slate-200 outline-none focus:border-sky-200/30" /></div>
-                  {providerNotice && <div className={'rounded-xl border px-3 py-2 text-xs ' + (providerNotice.toLowerCase().includes('error') || providerNotice.toLowerCase().includes('failed') || providerNotice.toLowerCase().includes('returned') ? 'border-rose-300/15 bg-rose-300/[0.06] text-rose-200' : 'border-emerald-300/15 bg-emerald-300/[0.06] text-emerald-200')}>{providerNotice}</div>}
-                  <div className="flex flex-wrap gap-2"><button type="button" onClick={() => void testProvider()} disabled={providerTesting || !providerBaseURL} className="flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-300 hover:bg-white/[0.06] disabled:opacity-40">{providerTesting ? <Loader2 className="h-3.5 w-3.5 alisa-spinner" /> : <Wifi className="h-3.5 w-3.5" />} Test connection</button><button type="button" onClick={() => void saveProvider(false)} disabled={!providerName || !providerBaseURL || !providerModel} className="rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-300 hover:bg-white/[0.06] disabled:opacity-40">Save profile</button><button type="button" onClick={() => void saveProvider(true)} disabled={!providerName || !providerBaseURL || !providerModel} className="rounded-xl bg-sky-300 px-3 py-2 text-xs font-semibold text-[#13202f] hover:bg-sky-200 disabled:opacity-40">Save & use</button></div>
-                  <div className="border-t border-white/[0.07] pt-4"><div className="flex items-center gap-2 text-xs font-medium text-slate-300"><FolderOpen className="h-3.5 w-3.5 text-sky-200" />Current project</div><div className="mt-2 flex items-center gap-2 rounded-xl border border-white/[0.08] bg-black/20 p-3"><span className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-500">{workspaceDir}</span><button type="button" onClick={() => void chooseWorkspace()} className="shrink-0 rounded-lg bg-white/[0.07] px-2.5 py-1.5 text-[11px] text-slate-300 hover:bg-white/[0.12]">Change</button></div></div>
+                <ProviderEditor
+                  key={settingsProviderId || 'new'}
+                  api={api}
+                  provider={providers.find(item => item.id === settingsProviderId) ?? null}
+                  activeProviderId={activeProviderId}
+                  knownModels={settingsModelOptions}
+                  onNotice={notify}
+                  onSaved={(config, providerId, models) => {
+                    applyConfig(config);
+                    if (providerId) {
+                      setSettingsProviderId(providerId);
+                      if (models.length) setModelCatalog(previous => ({ ...previous, [providerId]: models }));
+                    }
+                    if (providerId && config.activeProviderId === providerId) void loadProviderModels(providerId, true);
+                  }}
+                />
+              </div>
+              )}
+              {(settingsTab === 'claude' || settingsTab === 'runtime' || settingsTab === 'worktrees') && (
+                <div className="mx-auto max-w-2xl">
+                  <IntegrationsPanel section={settingsTab} workspaceDir={workspaceDir} onNotice={notify} onChanged={() => void loadIntegrationSummary()} />
+                </div>
+              )}
+              {settingsTab === 'plugins' && (
+                <div className="mx-auto max-w-2xl">
+                  <PluginsPanel workspaceDir={workspaceDir} onNotice={notify} onChanged={() => void loadIntegrationSummary()} />
+                </div>
+              )}
+              {settingsTab === 'general' && (
+              <div className="mx-auto max-w-2xl space-y-4">
+                  <div><div className="flex items-center gap-2 text-xs font-medium text-slate-300"><FolderOpen className="h-3.5 w-3.5 text-sky-200" />Current project</div><div className="mt-2 flex items-center gap-2 rounded-xl border border-white/[0.08] bg-black/20 p-3"><span className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-500">{workspaceDir}</span><button type="button" onClick={() => void chooseWorkspace()} className="shrink-0 rounded-lg bg-white/[0.07] px-2.5 py-1.5 text-[11px] text-slate-300 hover:bg-white/[0.12]">Change</button></div></div>
                   <div className="border-t border-white/[0.07] pt-4"><div className="flex items-center justify-between gap-3"><div className="flex items-center gap-2 text-xs font-medium text-slate-300"><ShieldCheck className={'h-3.5 w-3.5 ' + (yoloMode ? 'text-rose-200' : 'text-emerald-200')} />Execution safety</div><button type="button" onClick={() => void toggleYolo()} disabled={busy || yoloSaving} className={'rounded-lg border px-2.5 py-1.5 text-[10px] uppercase tracking-[0.12em] disabled:opacity-40 ' + (yoloMode ? 'border-rose-300/25 bg-rose-300/10 text-rose-200' : 'border-white/[0.1] text-slate-500 hover:bg-white/[0.06] hover:text-slate-200')}>{yoloMode ? 'YOLO enabled' : 'Confirm actions'}</button></div><p className="mt-2 text-[10px] leading-5 text-slate-600">YOLO skips confirmation pauses for approval-gated agent tools. Workspace boundaries, read-only Ask/Plan modes, argument validation, and the terminal security gate remain active. This setting is saved in app data.</p></div>
                   <div className="border-t border-white/[0.07] pt-4"><div className="mb-2 flex items-center gap-2 text-xs font-medium text-slate-300"><ShieldCheck className="h-3.5 w-3.5 text-emerald-200" />Bundled capabilities</div><div className="space-y-1.5 font-mono text-[10px]"><div className="flex items-center justify-between border-l border-emerald-300/40 px-2 py-1"><span className="text-slate-400">MCP skill</span><span className="text-emerald-200">{capabilities.mcp?.skillInstalled ? (capabilities.mcp.availability === 'ready' ? 'config detected' : 'preinstalled') : 'unavailable'}</span></div><div className="flex items-center justify-between border-l border-sky-300/40 px-2 py-1"><span className="text-slate-400">Computer Use skill</span><span className="text-sky-200">{capabilities.computerUse?.skillInstalled ? (capabilities.computerUse.availability === 'ready' ? 'bridge detected' : 'preinstalled') : 'unavailable'}</span></div><div className="px-2 pt-1 text-[9px] text-slate-600">{capabilities.mcp?.serverCount || 0} MCP server config{(capabilities.mcp?.serverCount || 0) === 1 ? '' : 's'} detected · credentials stay local</div></div></div>
 
@@ -3162,13 +3292,13 @@ export default function AppV2() {
                       </div>
                     </div>
                   </div>
-                </div>
               </div>
+              )}
             </div>
           </div>
         </div>
       )}
-      {toast && <div className="alisa-toast fixed bottom-5 left-1/2 z-[60] -translate-x-1/2 rounded-xl border border-white/10 bg-[#1b202b] px-4 py-2.5 text-xs text-slate-200 shadow-2xl">{toast}</div>}
+      {toast &&<div className="alisa-toast fixed bottom-5 left-1/2 z-[60] -translate-x-1/2 rounded-xl border border-white/10 bg-[#1b202b] px-4 py-2.5 text-xs text-slate-200 shadow-2xl">{toast}</div>}
 
       <DiffViewerModal
         isOpen={Boolean(selectedDiffFile)}

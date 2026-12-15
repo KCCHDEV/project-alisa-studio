@@ -39,6 +39,40 @@ export interface WorktreeStatus {
   behind: number;
   lastCommit: { hash: string; subject: string; author: string; date: number } | null;
   missing: boolean;
+  /** An update from the main branch stopped at conflicts. */
+  merging?: boolean;
+}
+
+export type MergeStrategy = 'merge' | 'squash' | 'rebase';
+
+/** `/api/worktrees/merge-preview`: what merging would do, computed without touching any checkout. */
+export interface MergePreview {
+  target: string | null;
+  clean: boolean;
+  conflicts: string[];
+  alreadyMerged: boolean;
+  ahead: number;
+  behind: number;
+  mainClean: boolean;
+  worktreeClean: boolean;
+  merging: boolean;
+  /** Files still marked as conflicted while `merging`. */
+  unresolved: string[];
+}
+
+export const MERGE_STRATEGY_LABELS: Record<MergeStrategy, { label: string; hint: string }> = {
+  merge: { label: 'Merge commit', hint: 'Keeps every commit of the branch and adds a merge commit' },
+  squash: { label: 'Squash', hint: 'Lands all of the branch as one new commit' },
+  rebase: { label: 'Rebase', hint: 'Replays the branch on top of main, then fast-forwards main (linear history)' },
+};
+
+/** The prompt that asks a worktree's agent to finish an update that stopped at conflicts. */
+export function conflictPrompt(target: string | null, files: string[]): string {
+  return [
+    `Updating this branch from ${target ?? 'the main branch'} stopped at merge conflicts in:`,
+    ...files.map(file => `- ${file}`),
+    'Resolve the conflict markers so both sides keep working, run the project\'s checks, then commit the merge (git add the files and git commit --no-edit).',
+  ].join('\n');
 }
 
 export interface WorktreeRecord {
@@ -55,6 +89,8 @@ export interface WorktreeRecord {
   updatedAt: number;
   status: WorktreeStatus;
   orphaned: boolean;
+  /** Only right after creation: files copied in from the project (Settings → Worktrees). */
+  setup?: { copied: string[]; kept: string[]; skipped: { path: string; reason: string }[] };
 }
 
 export interface WorktreeRepoInfo {

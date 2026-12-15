@@ -55,6 +55,9 @@ export interface SwarmRunnerOptions {
   autoApprove?: boolean;
   maxRetries?: number;
   requestApproval?: AgentOptions['requestApproval'];
+  execWrapper?: AgentOptions['execWrapper'];
+  pluginSkills?: AgentOptions['pluginSkills'];
+  alwaysOnRules?: AgentOptions['alwaysOnRules'];
   onEvent?: (event: AgentEvent) => void;
   onGoalUpdate?: (goal: Goal | undefined) => void;
   onAgentCreated?: (agent: Agent) => void;
@@ -230,6 +233,9 @@ export class SwarmRunner {
       goal: this.currentGoal,
       contextWindow: this.options.contextWindow,
       autoApprove: this.options.autoApprove,
+      execWrapper: this.options.execWrapper,
+      pluginSkills: this.options.pluginSkills,
+      alwaysOnRules: this.options.alwaysOnRules,
       llm: new LLMClient({ ...this.options.llmConfig, maxRetries: this.maxRetries }),
       requestApproval: this.options.requestApproval
         ? (action, details, signal) => this.options.requestApproval!(action, { ...details, agentRole: definition.role }, signal)

@@ -22,6 +22,8 @@ export interface SuperAgentOptions {
   onEvent: (event: AgentEvent) => void;
   onGoalUpdate?: (goal: Goal | undefined) => void;
   requestApproval?: AgentOptions['requestApproval'];
+  pluginSkills?: AgentOptions['pluginSkills'];
+  alwaysOnRules?: AgentOptions['alwaysOnRules'];
 }
 
 export interface SuperAgentResult {
@@ -78,6 +80,8 @@ export async function runSuperAgent(options: SuperAgentOptions): Promise<SuperAg
     toolRegistry: createCoordinatorToolRegistry(),
     coordinator: bridge,
     requestApproval: options.requestApproval,
+    pluginSkills: options.pluginSkills,
+    alwaysOnRules: options.alwaysOnRules,
     onEvent: options.onEvent,
     onGoalUpdate: options.onGoalUpdate,
   });
