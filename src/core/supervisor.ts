@@ -98,7 +98,8 @@ export class TaskSupervisor {
   async assessCompletion(
     userPrompt: string,
     messages: Message[],
-    goal?: Goal
+    goal?: Goal,
+    signal?: AbortSignal
   ): Promise<SupervisorAssessment> {
     const lastMessage = messages.at(-1);
 
@@ -169,7 +170,7 @@ export class TaskSupervisor {
     }
 
     // 5. Check Goal steps completion
-    if (goal && Array.isArray(goal.steps) && goal.steps.length > 0) {
+    if (goal?.status === 'active' && Array.isArray(goal.steps) && goal.steps.length > 0) {
       const pendingSteps = goal.steps.filter(s => s.status !== 'completed');
       if (pendingSteps.length > 0) {
         const stepTitles = pendingSteps.map(s => `- ${s.title}`).join('\n');
@@ -203,7 +204,8 @@ export class TaskSupervisor {
         const result = await client.chatStream(
           [{ id: 'sup_check', role: 'user', content: checkPrompt, timestamp: Date.now() }],
           [],
-          {}
+          {},
+          signal
         );
 
         if (result.content.includes('STATUS: INCOMPLETE')) {

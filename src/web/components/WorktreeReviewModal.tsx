@@ -265,7 +265,7 @@ export function WorktreeReviewModal(props: ReviewModalProps) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
       <div className="flex h-[min(88vh,900px)] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0f131b] shadow-2xl">
-        <header className="flex shrink-0 items-center gap-2 border-b border-white/[0.08] px-4 py-3">
+        <header className="flex shrink-0 items-center gap-2 border-b border-white/[0.08] px-4 py-3" data-studio-art="archive">
           <div className="min-w-0 flex-1">
             <h2 className="truncate text-sm font-semibold text-slate-100">{record.title}</h2>
             <p className="truncate text-[11px] text-slate-500">{record.branch} · base {record.baseRef} · {files.length} file{files.length === 1 ? '' : 's'} changed · {openNotes.length} open note{openNotes.length === 1 ? '' : 's'}</p>

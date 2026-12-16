@@ -1,7 +1,9 @@
 export interface DesktopUpdateState {
-  status: 'idle' | 'dev' | 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'error';
+  status: 'idle' | 'dev' | 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'installing' | 'error';
   version?: string;
   percent?: number;
+  received?: number;
+  notes?: string;
   message?: string;
 }
 

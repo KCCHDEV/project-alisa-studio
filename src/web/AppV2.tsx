@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
 import {
   Activity,
@@ -14,7 +14,6 @@ import {
   Circle,
   Clock3,
   Code2,
-  Cpu,
   Crown,
   File,
   FileCode2,
@@ -51,7 +50,6 @@ import {
   Wifi,
   WifiOff,
   X,
-  Zap,
 } from 'lucide-react';
 import type { AgentMode, AgentStatus, ContextUsage, Goal, GoalStatus, Message, PlanItem, SwarmAgent } from '../core/types.ts';
 import { AlisaAvatar } from './components/AlisaAvatar';
@@ -63,6 +61,9 @@ import { ConfettiCanvas } from './components/ConfettiCanvas';
 import { LiveWebPreview } from './components/LiveWebPreview';
 import { TemplateShowcaseModal } from './components/TemplateShowcaseModal';
 import { OrchestratorView } from './components/OrchestratorView';
+import { WorkspaceActivity, RunningTool } from './components/WorkspaceActivity';
+import { useCommands } from './components/SlashMenu';
+import { Splitter } from './components/workspace/Splitter';
 import { WorktreeWorkspace } from './components/WorktreeWorkspace';
 import { isMainOwner, projectSwitchWarning } from './agent-workspace';
 import IntegrationsPanel from './components/IntegrationsPanel';
@@ -79,6 +80,7 @@ import {
   getSoundVolume,
   setSoundVolume,
   toggleSound,
+  subscribeSoundSettings,
 } from './audio/sound-fx';
 
 // The frontend is an internal Tauri webview. It is never a standalone browser client.
@@ -231,28 +233,6 @@ type CommandItem = {
   run: () => void;
 };
 
-const SLASH_COMMANDS = [
-  { id: 'help', label: '/help', detail: 'Show available commands' },
-  { id: 'models', label: '/models', detail: 'Change current model' },
-  { id: 'agents', label: '/agents', detail: 'Cycle agent mode' },
-  { id: 'swarm', label: '/swarm', detail: 'Toggle the multi-agent coding swarm' },
-  { id: 'yolo', label: '/yolo', detail: 'Toggle no-confirmation execution mode' },
-  { id: 'skills', label: '/skills', detail: 'Show bundled MCP and Computer Use skills' },
-  { id: 'character', label: '/character', detail: 'Show or hide the Yurachi companion' },
-  { id: 'goal', label: '/goal', detail: 'Open the persistent session goal' },
-  { id: 'files', label: '/files', detail: 'Open the project file system' },
-  { id: 'terminal', label: '/terminal', detail: 'Open the integrated local / SSH terminal' },
-  { id: 'ssh', label: '/ssh', detail: 'Open the remote SSH terminal connector' },
-  { id: 'sessions', label: '/sessions', detail: 'Open sessions' },
-  { id: 'new', label: '/new', detail: 'Start a new session' },
-  { id: 'clear', label: '/clear', detail: 'Clear the local transcript' },
-  { id: 'compact', label: '/compact', detail: 'Ask the agent to compact context' },
-  { id: 'diff', label: '/diff', detail: 'Review side-by-side visual diffs of changes' },
-  { id: 'preview', label: '/preview', detail: 'Toggle live in-app localhost web preview' },
-  { id: 'templates', label: '/templates', detail: 'Browse 1-click project starter templates' },
-  { id: 'theme', label: '/theme', detail: 'Open appearance settings' },
-  { id: 'settings', label: '/settings', detail: 'Open provider settings' },
-] as const;
 
 const MODES: Array<{ id: AgentMode; label: string; description: string }> = [
   { id: 'auto', label: 'Auto', description: 'ดำเนินงานและตรวจสอบให้ครบ' },
@@ -266,11 +246,11 @@ const DEFAULT_SKILLS = ['openclaude-code-standards', 'systematic-debugging', 'mc
 type CompanionPose = 'coding' | 'thinking' | 'terminal' | 'review' | 'success';
 
 const COMPANION_POSES: Record<CompanionPose, { src: string; label: string }> = {
-  coding: { src: './yurachi-chibi-coding.webp', label: 'coding' },
-  thinking: { src: './yurachi-chibi-thinking.webp', label: 'thinking' },
-  terminal: { src: './yurachi-chibi-terminal.webp', label: 'running terminal' },
-  review: { src: './yurachi-chibi-review.webp', label: 'reviewing changes' },
-  success: { src: './yurachi-chibi-success.webp', label: 'task complete' },
+  coding: { src: './art/coding.png', label: 'coding' },
+  thinking: { src: './art/thinking.png', label: 'thinking' },
+  terminal: { src: './art/terminal.png', label: 'running terminal' },
+  review: { src: './art/review.png', label: 'reviewing changes' },
+  success: { src: './art/success.png', label: 'task complete' },
 };
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -636,90 +616,7 @@ const ToolCard = memo(function ToolCard(props: { tool: ToolRun }) {
   const isError = tool.status === 'error';
   const filePath = typeof tool.args?.path === 'string' ? tool.args.path : undefined;
   const command = typeof tool.args?.command === 'string' ? tool.args.command : undefined;
-  const isFileAction = tool.toolName === 'write_file' || tool.toolName === 'patch_file';
-  const isTerminal = tool.toolName === 'terminal';
-
-  if (isRunning) {
-    return (
-      <div className="cyber-card-active relative my-2.5 overflow-hidden rounded-xl border border-cyan-500/40 bg-gradient-to-r from-[#071324]/95 via-[#0c1b36]/90 to-[#170e2b]/95 p-3.5 text-xs shadow-xl shadow-cyan-950/50">
-        {/* Top running laser beam ("แสงเลเซอร์วิ่งผ่าน") */}
-        <div className="absolute top-0 left-0 right-0 h-[2px] overflow-hidden pointer-events-none">
-          <div className="h-full w-2/5 bg-gradient-to-r from-transparent via-cyan-400 to-transparent animate-beam-runner shadow-[0_0_12px_#22d3ee]" />
-        </div>
-
-        {/* Ambient Hologram Shimmer */}
-        <div className="pointer-events-none absolute inset-0 animate-holo-shimmer opacity-25" />
-
-        <div className="relative flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-cyan-500/20 border border-cyan-400/40 text-cyan-300 shadow-[0_0_12px_rgba(6,182,212,0.4)]">
-              {isFileAction ? (
-                <Code2 className="h-4 w-4 animate-pulse text-cyan-300" />
-              ) : isTerminal ? (
-                <Terminal className="h-4 w-4 animate-pulse text-amber-300" />
-              ) : (
-                <Cpu className="h-4 w-4 animate-spin-slow text-violet-300" />
-              )}
-              <span className="absolute -top-1 -right-1 flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-80" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-cyan-400" />
-              </span>
-            </div>
-
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-semibold text-cyan-200 tracking-wide">
-                  {isFileAction
-                    ? tool.toolName === 'write_file'
-                      ? '⚡ กำลังสร้างและบันทึกไฟล์ (Writing File)...'
-                      : '⚡ กำลังแก้ไขโค้ด (Patching File)...'
-                    : isTerminal
-                      ? '🛠️ กำลังรัน Terminal / Build...'
-                      : `⚙️ กำลังประมวลผล ${toolLabel(tool)}...`}
-                </span>
-                {tool.agentRole && (
-                  <span className="rounded bg-white/10 px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-slate-300">
-                    {tool.agentRole}
-                  </span>
-                )}
-              </div>
-              {filePath && (
-                <div className="mt-1 flex items-center gap-1.5 font-mono text-[11px] text-cyan-300">
-                  <span className="rounded bg-black/60 border border-cyan-500/30 px-2 py-0.5 max-w-[460px] truncate shadow-inner">
-                    📄 {filePath}
-                  </span>
-                </div>
-              )}
-              {command && (
-                <div className="mt-1 flex items-center gap-1.5 font-mono text-[11px] text-amber-300">
-                  <span className="rounded bg-black/60 border border-amber-500/30 px-2 py-0.5 max-w-[460px] truncate shadow-inner">
-                    $ {command}
-                  </span>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Equalizer Wave ("เอฟเฟกต์วิ่งๆ") */}
-          <div className="flex items-center gap-2 shrink-0 bg-black/60 border border-cyan-500/30 rounded-lg px-2.5 py-1.5 shadow-[0_0_10px_rgba(6,182,212,0.2)]">
-            <div className="flex items-end gap-1 h-3.5">
-              <span className="w-1 bg-cyan-400 rounded-full equalizer-bar-1" />
-              <span className="w-1 bg-pink-400 rounded-full equalizer-bar-2" />
-              <span className="w-1 bg-cyan-300 rounded-full equalizer-bar-3" />
-              <span className="w-1 bg-purple-400 rounded-full equalizer-bar-4" />
-              <span className="w-1 bg-cyan-400 rounded-full equalizer-bar-5" />
-            </div>
-            <span className="font-mono text-[10px] text-cyan-300 uppercase tracking-widest hidden sm:inline">LIVE RUN</span>
-          </div>
-        </div>
-
-        {/* Bottom dual running laser line */}
-        <div className="relative mt-2.5 h-1 w-full overflow-hidden rounded-full bg-slate-900/90 border border-white/5">
-          <div className="h-full w-2/5 rounded-full bg-gradient-to-r from-transparent via-cyan-400 to-transparent animate-beam-runner shadow-[0_0_12px_#06b6d4]" />
-        </div>
-      </div>
-    );
-  }
+  if (isRunning) return <RunningTool tool={tool} />;
 
   return (
     <div className={"tool-event mt-2 text-xs rounded-lg border p-2.5 transition " + (isError ? "border-rose-500/30 bg-rose-950/15" : "border-white/[0.08] bg-white/[0.02] hover:bg-white/[0.04]")}>
@@ -744,92 +641,6 @@ const ToolCard = memo(function ToolCard(props: { tool: ToolRun }) {
           <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-5 text-slate-400">{tool.error || tool.result || JSON.stringify(tool.args, null, 2)}</pre>
         </div>
       )}
-    </div>
-  );
-});
-
-const LiveWorkspaceActivityBar = memo(function LiveWorkspaceActivityBar(props: {
-  busy: boolean;
-  statusDetail?: string;
-  tools: ToolRun[];
-}) {
-  if (!props.busy) return null;
-  const activeTool = props.tools.find(t => t.status === 'running') || props.tools.at(-1);
-  const filePath = typeof activeTool?.args?.path === 'string' ? activeTool.args.path : undefined;
-  const command = typeof activeTool?.args?.command === 'string' ? activeTool.args.command : undefined;
-  const isFile = activeTool?.toolName === 'write_file' || activeTool?.toolName === 'patch_file';
-
-  return (
-    <div className="cyber-card-active relative my-3 overflow-hidden rounded-xl border border-cyan-500/40 bg-gradient-to-r from-[#071324]/90 via-[#0d1c38]/85 to-[#160f2b]/90 p-3.5 shadow-2xl shadow-cyan-950/50 backdrop-blur-md">
-      {/* Top Running Laser Streak ("เอฟเฟกต์แสงเลเซอร์วิ่งผ่าน") */}
-      <div className="absolute top-0 left-0 right-0 h-[2px] overflow-hidden pointer-events-none">
-        <div className="h-full w-2/5 bg-gradient-to-r from-transparent via-cyan-400 to-transparent animate-beam-runner shadow-[0_0_12px_#22d3ee]" />
-      </div>
-
-      {/* Ambient Holo Shimmer */}
-      <div className="pointer-events-none absolute inset-0 animate-holo-shimmer opacity-25" />
-
-      <div className="relative flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-cyan-500/20 border border-cyan-400/40 text-cyan-300 shadow-[0_0_14px_rgba(6,182,212,0.45)]">
-            <Zap className="h-4 w-4 animate-bounce text-cyan-300" />
-            <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-80" />
-              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-cyan-500" />
-            </span>
-          </div>
-
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold tracking-wide text-cyan-100">
-                {isFile ? '⚡ กำลังสร้างและคอมไพล์ไฟล์ (File Pipeline Active)' : '🚀 AI กำลังทำงาน (Workspace Operation Active)'}
-              </span>
-              <span className="flex items-center gap-1 rounded bg-cyan-950/80 border border-cyan-500/40 px-1.5 py-0.5 text-[9px] font-mono text-cyan-300">
-                <span className="h-1.5 w-1.5 rounded-full bg-cyan-400 animate-pulse" />
-                <span>RUNNING</span>
-              </span>
-            </div>
-            <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-300">
-              <span className="truncate">{props.statusDetail || 'AI is executing commands...'}</span>
-            </div>
-            {filePath && (
-              <div className="mt-1.5 flex items-center gap-1.5 font-mono text-[11px] text-cyan-200">
-                <span className="rounded bg-black/60 border border-cyan-500/30 px-2 py-0.5 max-w-[480px] truncate shadow-inner">
-                  📄 {filePath}
-                </span>
-              </div>
-            )}
-            {command && (
-              <div className="mt-1.5 flex items-center gap-1.5 font-mono text-[11px] text-amber-200">
-                <span className="rounded bg-black/60 border border-amber-500/30 px-2 py-0.5 max-w-[480px] truncate shadow-inner">
-                  $ {command}
-                </span>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Dynamic Running Pulse & Equalizer Bars */}
-        <div className="flex items-center gap-2 bg-black/60 border border-cyan-500/30 rounded-lg px-3 py-1.5 shadow-[0_0_10px_rgba(6,182,212,0.2)]">
-          <div className="flex items-end gap-1 h-4">
-            <span className="w-1 bg-cyan-400 rounded-full equalizer-bar-1" />
-            <span className="w-1 bg-pink-400 rounded-full equalizer-bar-2" />
-            <span className="w-1 bg-cyan-300 rounded-full equalizer-bar-3" />
-            <span className="w-1 bg-purple-400 rounded-full equalizer-bar-4" />
-            <span className="w-1 bg-cyan-400 rounded-full equalizer-bar-5" />
-          </div>
-          <div className="flex gap-1 text-[10px]">
-            <span className="h-1.5 w-1.5 rounded-full bg-cyan-400 data-dot-1" />
-            <span className="h-1.5 w-1.5 rounded-full bg-pink-400 data-dot-2" />
-            <span className="h-1.5 w-1.5 rounded-full bg-purple-400 data-dot-3" />
-          </div>
-        </div>
-      </div>
-
-      {/* Bottom dual running laser beam */}
-      <div className="relative mt-3 h-1 w-full overflow-hidden rounded-full bg-slate-900/90 border border-white/5">
-        <div className="h-full w-1/3 rounded-full bg-gradient-to-r from-cyan-500 via-pink-500 to-cyan-400 animate-beam-runner shadow-[0_0_12px_#06b6d4]" />
-      </div>
     </div>
   );
 });
@@ -1227,6 +1038,11 @@ export default function AppV2() {
   const [goalDraftStatus, setGoalDraftStatus] = useState<GoalStatus>('active');
   const [goalDraftProgress, setGoalDraftProgress] = useState('0');
   const [goalSaving, setGoalSaving] = useState(false);
+  const [goalError, setGoalError] = useState('');
+  const goalPending = useRef(false);
+  const goalDirty = goalDraftTitle.trim() !== (goal?.title ?? '') ||
+    goalDraftDescription.trim() !== (goal?.description ?? '') ||
+    goalDraftStatus !== (goal?.status ?? 'active') || Number(goalDraftProgress) !== (goal?.progress ?? 0);
   const [messages, setMessages] = useState<Message[]>([]);
   const [plan, setPlan] = useState<PlanItem[]>([]);
   const [mode, setMode] = useState<AgentMode>('code');
@@ -1237,7 +1053,7 @@ export default function AppV2() {
   const [swarmPhase, setSwarmPhase] = useState('');
   const [contextUsage, setContextUsage] = useState<ContextUsage>({ usedTokens: 0, maxTokens: 128_000, percent: 0 });
   const [input, setInput] = useState('');
-  const [slashIndex, setSlashIndex] = useState(0);
+
   const [fileReferenceIndex, setFileReferenceIndex] = useState(0);
   const [status, setStatus] = useState<AgentStatus>('idle');
   const [statusDetail, setStatusDetail] = useState('Connecting to backend…');
@@ -1303,10 +1119,11 @@ export default function AppV2() {
   const [skills, setSkills] = useState<string[]>(DEFAULT_SKILLS);
   const [capabilities, setCapabilities] = useState<CapabilityStatusView>({});
   const [showYurachiCompanion, setShowYurachiCompanion] = useState(true);
-  const [soundEnabledState, setSoundEnabledState] = useState(() => isSoundEnabled());
-  const [soundVolumeState, setSoundVolumeState] = useState(() => getSoundVolume());
+  const soundEnabledState = useSyncExternalStore(subscribeSoundSettings, isSoundEnabled);
+  const soundVolumeState = useSyncExternalStore(subscribeSoundSettings, getSoundVolume);
   const [workspaceTransition, setWorkspaceTransition] = useState<{ path: string; stage: 'opening' | 'ready'; closing?: boolean } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const wsRunIdRef = useRef<string>();
   const bootstrapInFlight = useRef(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
@@ -1492,6 +1309,7 @@ export default function AppV2() {
     setSessionTitle(summary?.title || 'New chat');
     setMode(summary?.mode || 'code');
     setSwarmEnabled(Boolean(summary?.swarm));
+    setGoalError('');
     setGoal(data.goal || summary?.goal);
     setGoalDraftTitle((data.goal || summary?.goal)?.title || '');
     setGoalDraftDescription((data.goal || summary?.goal)?.description || '');
@@ -1587,13 +1405,19 @@ export default function AppV2() {
       const agent = entry.info.label ?? entry.info.agent;
       const folder = isMainOwner(entry.info.owner) ? 'main workspace' : entry.info.cwd?.split(/[\\/]/).filter(Boolean).at(-1);
       const where = folder ? ` · ${folder}` : '';
-      if (entry.status === 'attention') notify(`${agent} needs your input${where}`);
-      else if (entry.status === 'idle' && previous === 'working') notify(`${agent} finished${where}`);
+      if (entry.status === 'attention') {
+        notify(`${agent} needs your input${where}`);
+        void playChime('bubble');
+      } else if (entry.status === 'idle' && previous === 'working') {
+        notify(`${agent} finished${where}`);
+        void playChime('success');
+      }
     });
   }, [notify]);
 
   const handleServerEvent = useCallback((data: any) => {
     if (data.type === 'task_state') {
+      wsRunIdRef.current = data.runId;
       setStatus(data.status || 'idle');
       setStatusDetail(data.detail || (data.status === 'idle' ? 'Ready' : statusLabel(data.status, true)));
       if (typeof data.yolo === 'boolean') setYoloMode(data.yolo);
@@ -1601,6 +1425,7 @@ export default function AppV2() {
       return;
     }
     if (data.type === 'status_change') {
+      if (!data.runId && data.status === 'idle') wsRunIdRef.current = undefined;
       const eventStatus = data.agentRole && swarmEnabledRef.current && (data.status === 'done' || data.status === 'idle') ? 'acting' : (data.status || 'idle');
       setStatus(eventStatus);
       setStatusDetail((data.agentRole ? `${data.agentRole} · ` : '') + (data.detail || (eventStatus === 'idle' ? 'Ready' : statusLabel(eventStatus, true))));
@@ -1669,17 +1494,11 @@ export default function AppV2() {
       const next: ToolRun = { toolName: data.toolName, toolCallId: data.toolCallId || String(Date.now()), args: data.args || {}, status: 'running', agentRole: data.agentRole };
       setToolRuns(previous => [...previous.filter(item => item.toolCallId !== next.toolCallId), next]);
       addActivity({ kind: 'tool', label: toolLabel(next), detail: JSON.stringify(next.args) });
-      if (data.toolName === 'write_file' || data.toolName === 'patch_file') {
-        playChime('click');
-      }
       return;
     }
     if (data.type === 'tool_call_end' || data.type === 'tool_end') {
       setToolRuns(previous => previous.map(item => item.toolCallId === data.toolCallId ? { ...item, result: String(data.result || ''), error: data.error, status: data.error ? 'error' : 'success', agentRole: data.agentRole || item.agentRole } : item));
       addActivity({ kind: data.error ? 'error' : 'tool', label: (data.error ? 'Failed: ' : 'Completed: ') + String(data.toolName || 'tool'), detail: data.error || undefined });
-      if (!data.error && (data.toolName === 'write_file' || data.toolName === 'patch_file')) {
-        playChime('bubble');
-      }
       scheduleFilesRefresh();
       return;
     }
@@ -1702,7 +1521,20 @@ export default function AppV2() {
       }
       return;
     }
+    if (data.type === 'orchestrator_run_finished') {
+      if (!wsRunIdRef.current || data.run?.id !== wsRunIdRef.current) return;
+      const run = data.run;
+      data = {
+        type: 'session_saved',
+        sessionId: run.sessionId,
+        status: run.status === 'cancelled' ? 'idle' : run.status,
+        detail: run.detail,
+        durationMs: run.durationMs,
+        completedAt: run.completedAt,
+      };
+    }
     if (data.type === 'session_saved') {
+      wsRunIdRef.current = undefined;
       const finalStatus = data.status || 'done';
       const durationMs = Number.isFinite(Number(data.durationMs)) ? Math.max(0, Number(data.durationMs)) : 0;
       const duration = formatDuration(durationMs);
@@ -1832,12 +1664,7 @@ export default function AppV2() {
     ...providerTestModels,
     ...(providerModel ? [providerModel] : []),
   ])), [modelCatalog, providerModel, providerTestModels, settingsProviderId]);
-  const slashQueryMatch = input.match(/^\/([^\s]*)$/);
-  const slashMatches = useMemo(() => {
-    if (!slashQueryMatch) return [];
-    const query = slashQueryMatch[1].toLowerCase();
-    return SLASH_COMMANDS.filter(command => command.id.includes(query) || command.label.includes(query));
-  }, [slashQueryMatch?.[1]]);
+
   const fileReferenceMatch = input.match(/(?:^|\s)@([^\s]*)$/);
   const fileReferenceOptions = useMemo(() => {
     if (!fileReferenceMatch) return [];
@@ -1950,49 +1777,43 @@ export default function AppV2() {
     }
   };
 
-  const saveGoal = async () => {
+  const persistGoal = async (action: 'save' | 'run' | 'clear') => {
+    const id = sessionIdRef.current;
+    if (busy || goalPending.current || !id) return;
     const title = goalDraftTitle.trim();
-    if (!title || !sessionIdRef.current) {
-      notify('Goal title is required');
-      return;
-    }
-    const nextGoal: Goal = {
-      id: goal?.id || `goal_${Date.now()}`,
-      title,
-      description: goalDraftDescription.trim(),
-      status: goalDraftStatus,
-      progress: Math.max(0, Math.min(100, Number.parseInt(goalDraftProgress, 10) || 0)),
-      steps: goal?.steps || [],
-      createdAt: goal?.createdAt || Date.now(),
-      updatedAt: Date.now(),
+    if (action !== 'clear' && !title) return setGoalError('Enter a goal title.');
+    if (action === 'run' && goalDraftStatus !== 'active') return;
+    const draft = action === 'clear' ? null : {
+      id: goal?.id, title, description: goalDraftDescription.trim(),
+      status: goalDraftStatus, progress: Number(goalDraftProgress),
+      steps: goal?.steps ?? [], createdAt: goal?.createdAt,
     };
+    goalPending.current = true;
     setGoalSaving(true);
+    setGoalError('');
     try {
-      const data = await api<{ goal?: Goal }>('/api/goals', { method: 'POST', body: JSON.stringify({ sessionId: sessionIdRef.current, goal: nextGoal }) });
-      const saved = data.goal || nextGoal;
+      const data = await api<{ success: boolean; goal?: Goal }>('/api/goals', {
+        method: 'POST', body: JSON.stringify({ sessionId: id, goal: draft }),
+      });
+      if (sessionIdRef.current !== id) return;
+      const saved = data.goal;
+      if (!data.success || (!!saved !== !!draft)) throw Error('The server did not confirm this change.');
       setGoal(saved);
-      setGoalDraftTitle(saved.title);
-      setGoalDraftDescription(saved.description || '');
-      setGoalDraftStatus(saved.status);
-      setGoalDraftProgress(String(saved.progress));
-      notify('Goal saved');
-    } catch (error) { notify(errorText(error)); }
-    finally { setGoalSaving(false); }
-  };
-
-  const clearGoal = async () => {
-    if (!sessionIdRef.current) return;
-    setGoalSaving(true);
-    try {
-      await api('/api/goals', { method: 'POST', body: JSON.stringify({ sessionId: sessionIdRef.current, goal: null }) });
-      setGoal(undefined);
-      setGoalDraftTitle('');
-      setGoalDraftDescription('');
-      setGoalDraftStatus('active');
-      setGoalDraftProgress('0');
-      notify('Goal cleared');
-    } catch (error) { notify(errorText(error)); }
-    finally { setGoalSaving(false); }
+      setGoalDraftTitle(saved?.title ?? '');
+      setGoalDraftDescription(saved?.description ?? '');
+      setGoalDraftStatus(saved?.status ?? 'active');
+      setGoalDraftProgress(String(saved?.progress ?? 0));
+      setSessions(items => items.map(item => item.id === id ? { ...item, goal: saved } : item));
+      if (action === 'run' && saved) {
+        const prompt = [saved.title, saved.description].filter(Boolean).join('\n\n');
+        if (!sendTask(prompt, undefined, undefined, true)) setGoalError('Goal saved. Reconnect and click Run goal to start.');
+      } else notify(saved ? 'Goal saved' : 'Goal cleared');
+    } catch (error) {
+      if (sessionIdRef.current === id) setGoalError(errorText(error));
+    } finally {
+      goalPending.current = false;
+      setGoalSaving(false);
+    }
   };
 
   const createWorkspaceEntry = async (directory: boolean) => {
@@ -2006,15 +1827,29 @@ export default function AppV2() {
     } catch (error) { notify(errorText(error)); }
   };
 
-  const runSlashCommand = (commandId: string) => {
-    setInput('');
-    setSlashIndex(0);
-    if (commandId === 'help') {
-      notify('/models  /agents  /swarm  /skills  /character  /goal  /files  /terminal  /ssh  /sessions  /new  /clear  /compact  /settings');
+  const runSlashCommand = (commandId: string, args: string) => {
+    if (commandId === 'model') {
+      if (args) void commitModel(args);
+      else {
+        setModelMenuOpen(true);
+        window.requestAnimationFrame(() => modelInputRef.current?.focus());
+      }
       return;
     }
-    if (commandId === 'models') {
-      window.requestAnimationFrame(() => modelInputRef.current?.focus());
+    if (commandId === 'mode') { setMode(args as AgentMode); notify('Mode: ' + args); return; }
+    if (commandId === 'stop') { if (busy) stopTask(); else notify('No active task'); return; }
+    if (commandId === 'tasks' || commandId === 'activity' || commandId === 'context' || commandId === 'changes') {
+      setInspectorTab(commandId === 'tasks' ? 'agents' : commandId);
+      setInspectorOpen(true);
+      return;
+    }
+    if (commandId === 'rename' || commandId === 'pin' || commandId === 'unpin' || commandId === 'archive' || commandId === 'restore') {
+      void sessionAction(sessionId, commandId, args);
+      return;
+    }
+    if (commandId === 'sound') { setSoundEnabled(!soundEnabledState); notify(soundEnabledState ? 'Sound off' : 'Sound on'); return; }
+    if (commandId === 'plugins' || commandId === 'runtime' || commandId === 'claude' || commandId === 'providers' || commandId === 'worktrees') {
+      openSettingsTab(commandId);
       return;
     }
     if (commandId === 'agents') {
@@ -2031,12 +1866,6 @@ export default function AppV2() {
       void toggleYolo();
       return;
     }
-    if (commandId === 'skills') {
-      const mcp = capabilities.mcp?.availability === 'ready' ? 'MCP ready' : 'MCP skill ready';
-      const computerUse = capabilities.computerUse?.availability === 'ready' ? 'Computer Use bridge detected' : 'Computer Use skill ready';
-      notify(`${mcp} · ${computerUse}`);
-      return;
-    }
     if (commandId === 'character') {
       const next = !showYurachiCompanion;
       setShowYurachiCompanion(next);
@@ -2044,10 +1873,12 @@ export default function AppV2() {
       return;
     }
     if (commandId === 'goal') {
+      if (args) setGoalDraftTitle(args);
       setInspectorTab('goal');
       setInspectorOpen(true);
       return;
     }
+    if (commandId === 'memory') { void openFile('AGENTS.md'); return; }
     if (commandId === 'files') {
       setSidebarTab('files');
       setSidebarOpen(true);
@@ -2058,7 +1889,12 @@ export default function AppV2() {
       setTerminalOpen(true);
       return;
     }
-    if (commandId === 'sessions') {
+    if (commandId === 'resume') {
+      if (args) {
+        const found = sessions.filter(item => item.id === args || item.title.toLowerCase() === args.toLowerCase());
+        if (found.length === 1) { void selectSession(found[0].id); return; }
+        setSearch(args);
+      }
       setSidebarOpen(true);
       setSidebarTab('chats');
       return;
@@ -2073,11 +1909,6 @@ export default function AppV2() {
       setStreamingContent('');
       setStreamingThought('');
       notify('Transcript cleared from view');
-      return;
-    }
-    if (commandId === 'compact') {
-      setInput('Please compact the current context, keep the important decisions, and continue the task.');
-      window.requestAnimationFrame(() => textareaRef.current?.focus());
       return;
     }
     if (commandId === 'diff') {
@@ -2097,7 +1928,7 @@ export default function AppV2() {
       return;
     }
     if (commandId === 'theme') {
-      notify('Theme is fixed to the pure-black terminal workspace');
+      openSettingsTab('general');
       return;
     }
     if (commandId === 'settings') openSettings();
@@ -2109,11 +1940,11 @@ export default function AppV2() {
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
-  const sessionAction = async (id: string, action: 'rename' | 'pin' | 'unpin' | 'archive' | 'restore') => {
+  const sessionAction = async (id: string, action: 'rename' | 'pin' | 'unpin' | 'archive' | 'restore', suppliedTitle?: string) => {
     try {
       let title: string | undefined;
       if (action === 'rename') {
-        title = window.prompt('ชื่อแชต', sessions.find(item => item.id === id)?.title || '')?.trim();
+        title = suppliedTitle || window.prompt('Chat title', sessions.find(item => item.id === id)?.title || '')?.trim();
         if (!title) return;
       }
       await api('/api/sessions/action', { method: 'POST', body: JSON.stringify({ id, action, title }) });
@@ -2122,18 +1953,17 @@ export default function AppV2() {
     } catch (error) { notify(errorText(error)); }
   };
 
-  const sendPrompt = (event?: FormEvent) => {
-    event?.preventDefault();
-    const prompt = input.trim();
-    if (!prompt || busy || !sessionIdRef.current || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+  const sendTask = (prompt: string, override?: AgentMode, requestedSkills?: string[], fromGoal = false) => {
+    if (!prompt || busy || (!fromGoal && goalPending.current) || !sessionIdRef.current || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
     const optimistic: Message = { id: 'local_' + Date.now(), role: 'user', content: prompt, timestamp: Date.now() };
     setMessages(previous => [...previous, optimistic]);
-    setInput('');
+    if (!fromGoal) setInput('');
     setAutoFollow(true);
     setStatus('thinking');
     setStatusDetail('Thinking…');
     addActivity({ kind: 'system', label: 'Task started', detail: prompt });
-    wsRef.current.send(JSON.stringify({ type: 'start_task', sessionId: sessionIdRef.current, prompt, skills, mode, model, swarm: swarmEnabled, yolo: yoloMode }));
+    wsRef.current.send(JSON.stringify({ type: 'start_task', sessionId: sessionIdRef.current, prompt, skills: requestedSkills ?? skills, mode: override ?? mode, model, swarm: override ? false : swarmEnabled, yolo: yoloMode }));
+    return true;
   };
 
   const retryLastPrompt = useCallback(() => {
@@ -2151,7 +1981,9 @@ export default function AppV2() {
   }, [messages, busy, skills, mode, model, swarmEnabled, yoloMode, addActivity]);
 
   const stopTask = () => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: 'abort_task' }));
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'abort_task', runId: wsRunIdRef.current }));
+    }
   };
 
   const respondApproval = (approved: boolean) => {
@@ -2418,24 +2250,21 @@ export default function AppV2() {
     finally { setProviderTesting(false); }
   };
 
+  const commands = useCommands({
+    studio: true, workspace: workspaceDir, input, change: setInput, busy, connected, yolo: yoloMode,
+    status: [workspaceDir, model, mode, connected ? status : 'offline', yoloMode ? 'YOLO' : 'Approvals enabled',
+      'Context ' + contextUsage.usedTokens + ' / ' + contextUsage.maxTokens].join(' · '),
+    messages: chatMessages.map(m => ({ role: m.role, text: m.content || '' })),
+    run: runSlashCommand, send: sendTask,
+  });
+
+  const sendPrompt = (event?: FormEvent) => {
+    event?.preventDefault();
+    if (!commands.submit()) sendTask(input.trim());
+  };
+
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (slashMatches.length) {
-      if (event.key === 'ArrowDown') {
-        event.preventDefault();
-        setSlashIndex(previous => Math.min(previous + 1, slashMatches.length - 1));
-        return;
-      }
-      if (event.key === 'ArrowUp') {
-        event.preventDefault();
-        setSlashIndex(previous => Math.max(previous - 1, 0));
-        return;
-      }
-      if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey) {
-        event.preventDefault();
-        runSlashCommand(slashMatches[slashIndex]?.id || slashMatches[0].id);
-        return;
-      }
-    }
+    if (commands.key(event)) return;
     if (fileReferenceOptions.length) {
       if (event.key === 'ArrowDown') {
         event.preventDefault();
@@ -2570,6 +2399,7 @@ export default function AppV2() {
   return (
     <div className="alisa-shell relative flex h-full min-h-0 flex-col overflow-hidden bg-[#0b0d12] text-slate-200">
       <WorktreeWorkspace
+        onToggleChats={() => setSidebarOpen(open => !open)}
         key={workspaceDir}
         yoloMode={yoloMode}
         yoloSaving={yoloSaving}
@@ -2787,6 +2617,7 @@ export default function AppV2() {
             </div>
           </div>
         </aside>
+        {sidebarOpen && <Splitter name="Chats" initial={280} />}
 
         <main className="alisa-main relative flex min-w-0 flex-1 flex-col bg-[#0b0d12]/70">
           <div className="flex h-12 shrink-0 items-center justify-between border-b border-white/[0.06] px-4 md:px-8">
@@ -2863,7 +2694,7 @@ export default function AppV2() {
               {chatMessages.map(message => <MessageBubble key={message.id} message={message} messages={messages} tools={toolRuns} onRetryTask={retryLastPrompt} onOpenModelMenu={() => modelInputRef.current?.focus()} />)}
               {streamingContent && <MessageBubble message={{ id: 'streaming', role: 'assistant', content: streamingContent, timestamp: Date.now() }} messages={messages} tools={toolRuns} isStreaming onRetryTask={retryLastPrompt} onOpenModelMenu={() => modelInputRef.current?.focus()} />}
               {streamingThought && <div className="terminal-thought ml-5 border-l border-violet-300/20 pl-3 text-xs text-violet-200/60"><span className="mr-2 text-[10px] uppercase tracking-widest text-violet-300/50">Thought</span>{streamingThought}</div>}
-              <LiveWorkspaceActivityBar busy={busy} statusDetail={statusDetail} tools={toolRuns} />
+              {busy && <WorkspaceActivity status={status} detail={statusDetail} tools={toolRuns} streaming={!!streamingContent} />}
               {approval && (
                 <div className="terminal-approval border-l border-amber-300/50 pl-4 text-xs">
                   <div className="flex items-center gap-2 text-amber-200"><ShieldCheck className="h-4 w-4" /><span>Permission required · {approval.action}</span></div>
@@ -2878,12 +2709,12 @@ export default function AppV2() {
           {!autoFollow && <button type="button" onClick={() => { setAutoFollow(true); window.requestAnimationFrame(() => { const scroller = chatScrollRef.current; if (scroller) scroller.scrollTop = scroller.scrollHeight; }); }} className="terminal-jump absolute bottom-28 left-1/2 z-10 -translate-x-1/2 border border-white/15 bg-black px-3 py-1.5 text-[11px] text-slate-300 hover:border-white/30">↓ Jump to latest</button>}
           <div className="shrink-0 px-4 pb-4 md:px-10 md:pb-6">
             <form onSubmit={sendPrompt} className="terminal-composer relative mx-auto max-w-4xl border border-white/[0.12] bg-[#171b25]/80 p-2 shadow-2xl shadow-black/20">
-              {slashMatches.length > 0 && <div className="terminal-autocomplete absolute bottom-full left-0 right-0 z-20 mb-2 border border-white/10 bg-black p-1"><div className="px-2 py-1 text-[10px] text-slate-700">Commands · ↑ ↓ Enter</div>{slashMatches.map((command, index) => <button key={command.id} type="button" onClick={() => runSlashCommand(command.id)} className={'flex w-full items-center gap-3 px-2 py-1.5 text-left text-xs ' + (index === slashIndex ? 'bg-white/[0.08] text-slate-100' : 'text-slate-500 hover:bg-white/[0.04] hover:text-slate-200')}><span className="w-20 text-slate-300">{command.label}</span><span>{command.detail}</span></button>)}</div>}
+              {commands.menu}
               {fileReferenceOptions.length > 0 && <div className="terminal-autocomplete absolute bottom-full left-0 right-0 z-20 mb-2 border border-white/10 bg-black p-1"><div className="px-2 py-1 text-[10px] text-slate-700">Files · ↑ ↓ Enter</div>{fileReferenceOptions.map((file, index) => <button key={file.path} type="button" onClick={() => insertFileReference(file.path)} className={'flex w-full items-center gap-3 px-2 py-1.5 text-left text-xs ' + (index === fileReferenceIndex ? 'bg-white/[0.08] text-slate-100' : 'text-slate-500 hover:bg-white/[0.04] hover:text-slate-200')}><span className="w-4 text-slate-700">@</span><span className="truncate">{file.path}</span></button>)}</div>}
-              <textarea ref={textareaRef} value={input} onChange={event => { setInput(event.target.value); setSlashIndex(0); setFileReferenceIndex(0); }} onKeyDown={handleComposerKeyDown} disabled={!connected || busy} rows={3} placeholder={connected ? '> Ask anything…' : '> Waiting for backend…'} className="w-full resize-none bg-transparent px-3 py-2 font-mono text-sm leading-6 text-slate-100 outline-none placeholder:text-slate-600 disabled:cursor-not-allowed" />
+              <textarea ref={textareaRef} value={input} onChange={event => { commands.change(event.target.value); setFileReferenceIndex(0); }} onKeyDown={handleComposerKeyDown} rows={3} placeholder={connected ? '> Type / for commands or ask anything…' : '> Waiting for backend…'} className="w-full resize-none bg-transparent px-3 py-2 font-mono text-sm leading-6 text-slate-100 outline-none placeholder:text-slate-600 disabled:cursor-not-allowed" />
               <div className="flex items-center justify-between gap-2 px-2 pb-1">
                 <div className="flex min-w-0 items-center gap-3 text-[10px] text-slate-600"><span className="text-slate-400">{swarmEnabled ? 'Swarm' : currentMode.label}</span><span className={yoloMode ? 'text-rose-200' : 'text-slate-600'}>{yoloMode ? 'YOLO · no confirm' : 'confirm actions'}</span><span className="hidden truncate sm:inline">{activeProvider?.name || 'Provider'} / {model || 'No model'}</span><span className="hidden lg:inline">ctx {formatTokenCount(contextUsage.usedTokens)}/{formatTokenCount(contextUsage.maxTokens)} · {contextUsage.percent}%</span><span className="hidden md:inline">⌘/Ctrl + Enter</span><span className="hidden xl:inline">{connected ? 'connected' : 'offline'}</span></div>
-                <div className="flex items-center gap-1.5"><button type="button" onClick={() => setInput(previous => previous ? previous + '\n\nPlease use a checklist and verify the result.' : 'Please use a checklist and verify the result.')} className="hidden rounded-lg p-2 text-slate-500 hover:bg-white/[0.06] hover:text-slate-200 sm:block" title="Add verification instruction"><Sparkles className="h-4 w-4" /></button>{busy ? <button type="button" onClick={stopTask} className="flex items-center gap-1.5 rounded-xl bg-rose-300/15 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/25"><Square className="h-3 w-3 fill-current" /> Stop</button> : <button type="submit" disabled={!input.trim() || !connected} className="alisa-primary-action flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40"><Send className="h-3.5 w-3.5" /> Send</button>}</div>
+                <div className="flex items-center gap-1.5"><button type="button" onClick={() => setInput(previous => previous ? previous + '\n\nPlease use a checklist and verify the result.' : 'Please use a checklist and verify the result.')} className="hidden rounded-lg p-2 text-slate-500 hover:bg-white/[0.06] hover:text-slate-200 sm:block" title="Add verification instruction"><Sparkles className="h-4 w-4" /></button>{busy ? <button type="button" onClick={stopTask} className="flex items-center gap-1.5 rounded-xl bg-rose-300/15 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/25"><Square className="h-3 w-3 fill-current" /> Stop</button> : <button type="submit" disabled={!input.trim() || (!connected && !commands.parsed)} className="alisa-primary-action flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40"><Send className="h-3.5 w-3.5" /> Send</button>}</div>
               </div>
             </form>
           </div>
@@ -2917,6 +2748,7 @@ export default function AppV2() {
           )}
         </main>
 
+        {inspectorOpen && <Splitter name="Inspector" initial={310} right />}
         <aside className={'alisa-inspector flex shrink-0 flex-col overflow-hidden border-l border-white/[0.08] bg-[#11151d]/90 transition-[width,opacity] duration-200 max-md:absolute max-md:inset-y-0 max-md:right-0 max-md:z-30 max-md:shadow-2xl ' + (inspectorOpen ? 'w-[310px] opacity-100' : 'w-0 opacity-0')}>
           <div className="flex h-12 shrink-0 items-center justify-between border-b border-white/[0.07] px-3">
             <div className="tab-scroll flex min-w-0 items-center gap-1 overflow-x-auto">
@@ -2926,7 +2758,61 @@ export default function AppV2() {
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
             {inspectorTab === 'plan' && <div className="space-y-4"><div><div className="flex items-center justify-between"><div className="flex items-center gap-2 text-xs font-medium text-slate-200"><Sparkles className="h-3.5 w-3.5 text-pink-300" />Task plan</div>{plan.length > 0 && <span className="text-[10px] text-slate-600">{plan.filter(item => item.status === 'completed').length}/{plan.length}</span>}</div><p className="mt-1 text-[10px] leading-4 text-slate-600">{currentMode.description}</p></div><PlanList items={plan} /><div className="rounded-xl border border-white/[0.07] bg-black/15 p-3"><div className="text-[10px] uppercase tracking-[0.15em] text-slate-600">Active model</div><div className="mt-1 truncate text-xs text-slate-300">{model || 'Not configured'}</div><div className="mt-3 text-[10px] uppercase tracking-[0.15em] text-slate-600">Provider</div><div className="mt-1 truncate text-xs text-slate-400">{activeProvider?.name || 'Not configured'}</div></div></div>}
-            {inspectorTab === 'goal' && <div className="space-y-3"><div className="flex items-center gap-2 text-xs font-medium text-slate-200"><Target className="h-3.5 w-3.5 text-violet-200" />Persistent goal</div><p className="text-[10px] leading-4 text-slate-600">This goal follows the session and is included in every agent context.</p><input value={goalDraftTitle} onChange={event => setGoalDraftTitle(event.target.value)} disabled={busy || goalSaving} placeholder="Ship the new editor experience" className="w-full rounded-lg border border-white/[0.09] bg-black/20 px-2.5 py-2 text-xs text-slate-200 outline-none focus:border-violet-200/30 disabled:opacity-50" /><textarea value={goalDraftDescription} onChange={event => setGoalDraftDescription(event.target.value)} disabled={busy || goalSaving} rows={3} placeholder="What does done look like?" className="w-full resize-none rounded-lg border border-white/[0.09] bg-black/20 px-2.5 py-2 text-[11px] leading-5 text-slate-300 outline-none focus:border-violet-200/30 disabled:opacity-50" /><div className="grid grid-cols-2 gap-2"><label className="text-[10px] text-slate-600">Status<select value={goalDraftStatus} onChange={event => setGoalDraftStatus(event.target.value as GoalStatus)} disabled={busy || goalSaving} className="mt-1 w-full rounded-lg border border-white/[0.09] bg-black/20 px-2 py-2 text-[11px] text-slate-300 outline-none disabled:opacity-50"><option value="active">Active</option><option value="paused">Paused</option><option value="blocked">Blocked</option><option value="completed">Completed</option></select></label><label className="text-[10px] text-slate-600">Progress · {goalDraftProgress}%<input type="range" min="0" max="100" value={goalDraftProgress} onChange={event => setGoalDraftProgress(event.target.value)} disabled={busy || goalSaving} className="mt-3 w-full accent-violet-300 disabled:opacity-50" /></label></div><div className="flex gap-2"><button type="button" onClick={() => void saveGoal()} disabled={busy || goalSaving || !goalDraftTitle.trim()} className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-violet-300/15 px-3 py-2 text-[11px] text-violet-100 hover:bg-violet-300/25 disabled:opacity-40"><Save className="h-3.5 w-3.5" />{goalSaving ? 'Saving…' : 'Save goal'}</button><button type="button" onClick={() => void clearGoal()} disabled={busy || goalSaving || !goal} className="rounded-lg border border-white/[0.08] px-3 py-2 text-[11px] text-slate-500 hover:text-slate-200 disabled:opacity-40">Clear</button></div>{goal?.steps?.length ? <div className="border-t border-white/[0.07] pt-3"><div className="mb-2 text-[10px] uppercase tracking-[0.15em] text-slate-600">Goal steps</div><PlanList items={goal.steps} compact /></div> : <div className="border-l border-violet-300/20 pl-3 text-[10px] leading-5 text-slate-600">The Planner or Builder can add milestone steps with update_goal.</div>}</div>}
+            {inspectorTab === 'goal' && (
+              <div className="space-y-3 text-xs text-slate-300">
+                <div className="flex items-center gap-2 font-medium text-slate-100">
+                  <Target size={15} className="text-amber-200" /> Persistent goal
+                  <span className="ml-auto text-[10px] text-amber-200" role="status">
+                    {goalSaving ? 'Saving…' : goalDirty ? 'Unsaved' : goal ? 'Saved' : ''}
+                  </span>
+                </div>
+                <fieldset disabled={busy || goalSaving} onChange={() => setGoalError('')} className="min-w-0 space-y-3 disabled:opacity-70">
+                  <label className="block">Goal
+                    <textarea rows={2} maxLength={240} value={goalDraftTitle} onChange={e => setGoalDraftTitle(e.target.value)}
+                      placeholder="What should Alisa accomplish?" className="mt-1 w-full resize-y rounded-lg border border-white/10 bg-black/20 p-2 leading-5 text-slate-100" />
+                  </label>
+                  <label className="block">Done when <span className="text-slate-400">(optional)</span>
+                    <textarea rows={3} maxLength={2000} value={goalDraftDescription} onChange={e => setGoalDraftDescription(e.target.value)}
+                      placeholder="Describe the expected result" className="mt-1 w-full resize-y rounded-lg border border-white/10 bg-black/20 p-2 leading-5 text-slate-100" />
+                  </label>
+                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <label>Status
+                      <select value={goalDraftStatus} onChange={e => {
+                        const next = e.target.value as GoalStatus;
+                        setGoalDraftStatus(next);
+                        if (next === 'completed') setGoalDraftProgress('100');
+                      }} className="mt-1 w-full rounded-lg border border-white/10 bg-[#101d33] px-1 py-2">
+                        <option value="active">Active</option><option value="paused">Paused</option>
+                        <option value="blocked">Blocked</option><option value="completed">Completed</option>
+                      </select>
+                    </label>
+                    <label>Progress · {goalDraftProgress}%
+                      <input type="range" min="0" max="100" disabled={goalDraftStatus === 'completed'} value={goalDraftProgress}
+                        onChange={e => setGoalDraftProgress(e.target.value)} className="mt-3 w-full accent-amber-200" />
+                    </label>
+                  </div>
+                  <div className="flex gap-2">
+                    <button type="button" onClick={() => void persistGoal('save')} disabled={!sessionId || !goalDraftTitle.trim() || !goalDirty}
+                      className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-white/15 py-2 disabled:opacity-40"><Save size={13} /> Save goal</button>
+                    <button type="button" onClick={() => void persistGoal('clear')} disabled={!goal || !sessionId}
+                      className="rounded-lg border border-white/10 px-3 disabled:opacity-40">Clear</button>
+                  </div>
+                  <button type="button" onClick={() => void persistGoal('run')}
+                    disabled={!connected || !sessionId || !goalDraftTitle.trim() || goalDraftStatus !== 'active'}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-amber-200 py-2 font-semibold text-slate-950 disabled:opacity-40">
+                    <Play size={13} /> {goalDirty ? 'Save & run' : 'Run goal'}
+                  </button>
+                </fieldset>
+                {goalError && <p role="alert" className="break-words text-rose-300">{goalError}</p>}
+                <p className="text-[11px] leading-5 text-slate-400">
+                  {busy ? 'A task is running. You can edit the goal when it finishes.' :
+                    !connected || !sessionId ? 'Waiting for the session to connect.' :
+                    goalDraftStatus !== 'active' ? 'Set status to Active to run this goal.' :
+                    'Save keeps this goal in this chat. Run starts a task in ' + (swarmEnabled ? 'Swarm' : currentMode.label) + ' mode.'}
+                </p>
+                {!!goal?.steps?.length && <div className="border-t border-white/10 pt-3"><div className="mb-2">Goal steps</div><PlanList items={goal.steps} compact /></div>}
+              </div>
+            )}
             {inspectorTab === 'agents' && <div className="space-y-3"><div className="flex items-center gap-2 text-xs font-medium text-slate-200"><Users className="h-3.5 w-3.5 text-violet-200" />Agent swarm</div><div className="flex items-center justify-between text-[10px] text-slate-600"><span>{swarmEnabled ? 'Staged execution · shared workspace' : 'Single agent execution'}</span><span>{swarmAgents.filter(agent => agent.status === 'done').length}/{swarmAgents.length || 4}</span></div>{swarmAgents.length ? <div className="space-y-1">{swarmAgents.map(agent => <div key={agent.id} className="border-l border-white/[0.08] px-2.5 py-2"><div className="flex items-center gap-2 text-[11px] text-slate-300"><span className={'terminal-status ' + (agent.status === 'done' ? 'terminal-success' : agent.status === 'error' ? 'terminal-error' : agent.status === 'working' ? 'terminal-running' : 'text-slate-700')}>{agent.status === 'done' ? '✓' : agent.status === 'error' ? '×' : agent.status === 'working' ? '●' : '○'}</span><Bot className="h-3.5 w-3.5 text-slate-600" /><span className="flex-1">{agent.label}</span><span className="text-[9px] uppercase tracking-[0.12em] text-slate-700">{agent.status}</span></div>{agent.detail && <div className="mt-1 truncate pl-7 text-[9px] text-slate-600">{agent.detail}</div>}{agent.durationMs !== undefined && <div className="mt-1 pl-7 text-[9px] text-slate-700">{formatDuration(agent.durationMs)}</div>}</div>)}</div> : <div className="border-l border-white/[0.08] pl-3 text-[10px] leading-5 text-slate-600">Enable Swarm to run Explorer → Planner → Builder → Reviewer in one task. Each role reports into this session.</div>}{swarmPhase && <div className="border-t border-white/[0.07] pt-3 text-[10px] text-slate-600">{swarmPhase}</div>}</div>}
             {inspectorTab === 'context' && <div className="space-y-4"><div className="flex items-center gap-2 text-xs font-medium text-slate-200"><Gauge className="h-3.5 w-3.5 text-sky-200" />Context window</div><div><div className="flex items-center justify-between text-[10px] text-slate-500"><span>{formatTokenCount(contextUsage.usedTokens)} used</span><span>{formatTokenCount(contextUsage.maxTokens)} max</span></div><div className="mt-2 h-1 bg-white/[0.08]"><div className={'h-full ' + (contextUsage.percent >= 85 ? 'bg-rose-300' : contextUsage.percent >= 65 ? 'bg-amber-300' : 'bg-sky-300')} style={{ width: Math.min(100, contextUsage.percent) + '%' }} /></div><div className="mt-2 text-right font-mono text-[11px] text-slate-300">{contextUsage.percent}%</div></div><div className="border-t border-white/[0.07] pt-3"><div className="text-[10px] uppercase tracking-[0.15em] text-slate-600">Model route</div><div className="mt-1 break-all font-mono text-[11px] text-slate-300">{model || 'Not configured'}</div><div className="mt-3 text-[10px] uppercase tracking-[0.15em] text-slate-600">Window source</div><div className="mt-1 text-[10px] leading-5 text-slate-500">{modelContextWindows[model] ? 'Provider model metadata' : 'Safe estimate until provider metadata is loaded'}</div></div><div className="border-l border-sky-300/20 pl-3 text-[10px] leading-5 text-slate-600">Context usage is an estimate based on the prepared transcript and tool calls. Automatic compaction protects long-running sessions.</div></div>}
             {inspectorTab === 'changes' && <div className="space-y-3">
@@ -3174,14 +3060,7 @@ export default function AppV2() {
                       </div>
                       <button
                         type="button"
-                        onClick={() => {
-                          const next = toggleSound();
-                          setSoundEnabledState(next);
-                          if (next && soundVolumeState === 0) {
-                            setSoundVolume(85);
-                            setSoundVolumeState(85);
-                          }
-                        }}
+                        onClick={toggleSound}
                         className={`rounded-lg border px-2.5 py-1.5 text-[10px] uppercase tracking-[0.12em] transition ${
                           soundEnabledState
                             ? 'border-pink-500/30 bg-pink-500/10 text-pink-200'
@@ -3206,11 +3085,7 @@ export default function AppV2() {
                           onChange={e => {
                             const val = Number(e.target.value);
                             setSoundVolume(val);
-                            setSoundVolumeState(val);
-                            if (!soundEnabledState) {
-                              setSoundEnabled(true);
-                              setSoundEnabledState(true);
-                            }
+                            if (!soundEnabledState) setSoundEnabled(true);
                           }}
                           className="w-full accent-pink-400 cursor-pointer h-1.5 bg-white/10 rounded"
                         />
@@ -3224,70 +3099,15 @@ export default function AppV2() {
                       <div className="border-t border-white/[0.06] pt-2.5">
                         <div className="text-[10px] uppercase tracking-[0.14em] text-slate-400 mb-2">Test sound effects (ทดสอบฟังเสียง)</div>
                         <div className="flex flex-wrap gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!soundEnabledState || soundVolumeState === 0) {
-                                const newVol = soundVolumeState === 0 ? 85 : soundVolumeState;
-                                setSoundEnabled(true);
-                                setSoundEnabledState(true);
-                                setSoundVolume(newVol);
-                                setSoundVolumeState(newVol);
-                              }
-                              void playChime('start', { force: true });
-                            }}
-                            className="flex items-center gap-1 rounded-lg border border-pink-500/25 bg-pink-500/10 px-2.5 py-1.5 text-[10px] text-pink-200 hover:bg-pink-500/20 active:scale-95 transition"
-                          >
-                            🎵 Task Start
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!soundEnabledState || soundVolumeState === 0) {
-                                const newVol = soundVolumeState === 0 ? 85 : soundVolumeState;
-                                setSoundEnabled(true);
-                                setSoundEnabledState(true);
-                                setSoundVolume(newVol);
-                                setSoundVolumeState(newVol);
-                              }
-                              void playChime('success', { force: true });
-                            }}
-                            className="flex items-center gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5 text-[10px] text-emerald-200 hover:bg-emerald-500/20 active:scale-95 transition"
-                          >
-                            🎉 Victory Fanfare
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!soundEnabledState || soundVolumeState === 0) {
-                                const newVol = soundVolumeState === 0 ? 85 : soundVolumeState;
-                                setSoundEnabled(true);
-                                setSoundEnabledState(true);
-                                setSoundVolume(newVol);
-                                setSoundVolumeState(newVol);
-                              }
-                              void playChime('bubble', { force: true });
-                            }}
-                            className="flex items-center gap-1 rounded-lg border border-purple-500/25 bg-purple-500/10 px-2.5 py-1.5 text-[10px] text-purple-200 hover:bg-purple-500/20 active:scale-95 transition"
-                          >
-                            💭 Bubble Pop
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!soundEnabledState || soundVolumeState === 0) {
-                                const newVol = soundVolumeState === 0 ? 85 : soundVolumeState;
-                                setSoundEnabled(true);
-                                setSoundEnabledState(true);
-                                setSoundVolume(newVol);
-                                setSoundVolumeState(newVol);
-                              }
-                              void playChime('error', { force: true });
-                            }}
-                            className="flex items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[10px] text-rose-200 hover:bg-rose-500/20 active:scale-95 transition"
-                          >
-                            ⚠️ Error Alert
-                          </button>
+                          {([
+                            ['start', 'Task start'],
+                            ['success', 'Task completed'],
+                            ['bubble', 'Needs input'],
+                            ['error', 'Task failed'],
+                          ] as const).map(([type, label]) => (
+                            <button key={type} type="button" className="studio-button" disabled={!soundVolumeState}
+                              onClick={() => void playChime(type, { force: true })}>{label}</button>
+                          ))}
                         </div>
                       </div>
                     </div>

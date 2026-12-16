@@ -53,6 +53,7 @@ export function AgentTabBar(props: AgentTabBarProps) {
         return (
           <div
             key={tab.id}
+            data-studio-tab-selected={isActive}
             className={'group flex shrink-0 items-center rounded-t-lg border-b-2 text-[11px] transition ' + (isActive
               ? (tab.kind === 'alisa' ? 'border-pink-300/60 bg-white/[0.06] text-white' : 'border-sky-300/60 bg-white/[0.06] text-white')
               : 'border-transparent text-slate-500 hover:bg-white/[0.03] hover:text-slate-300')}

@@ -3,10 +3,11 @@ import { Bot, CheckCircle2, Columns2, Columns3, Download, Grid2x2, History, Layo
 import { resumePlan } from '../../agent-resume';
 import type { RunSnapshot } from '../../orchestrator-types';
 import { coreApi, coreAvailable, type TerminalAgent, type TerminalRequest, type TerminalStatus } from '../../core-api';
-import { terminalStore, useTerminalEntries, type TerminalEntry } from '../../terminal-store';
+import { terminalLabel, terminalStore, useTerminalEntries, type TerminalEntry } from '../../terminal-store';
 import { TerminalHost } from '../TerminalHost.tsx';
 import { paneGridClass, resizePanes } from '../../terminal-layout';
 import { installingAgents, LAST_AGENT_KEY, mainOwner, ownedBy, readSetting, rememberedOptions, writeSetting } from '../../agent-workspace';
+import { PaneDividers } from './PaneDividers';
 import { AgentLauncher, type LaunchChoice } from './AgentLauncher.tsx';
 
 interface AgentTerminalPaneProps {
@@ -29,6 +30,8 @@ interface AgentTerminalPaneProps {
   /** Set by Ctrl+Shift+T for this tab: open the launcher over the terminals. */
   launcherRequest?: number;
   onLauncherRequestDone?: () => void;
+  focusRequest?: string;
+  onFocusRequestDone?: () => void;
 }
 
 /** How often an install that is running checks whether its agent is there yet. */
@@ -60,7 +63,7 @@ function statusText(entry: TerminalEntry): string {
  * shown at once (side by side, or a 2×2 grid).
  */
 export function AgentTerminalPane(props: AgentTerminalPaneProps) {
-  const { worktreeId, project, cwdLabel, task, agents, onAgentsChange, onNewAgent, onOpenAlisa, launcherRequest, onLauncherRequestDone } = props;
+  const { worktreeId, project, cwdLabel, task, agents, onAgentsChange, onNewAgent, onOpenAlisa, launcherRequest, onLauncherRequestDone, focusRequest, onFocusRequestDone } = props;
   const owner = worktreeId ? `worktree:${worktreeId}` : mainOwner(project);
   const entries = useTerminalEntries();
   const sessions = useMemo(() => entries.filter(entry => ownedBy(entry.info.owner, owner)), [entries, owner]);
@@ -120,7 +123,9 @@ export function AgentTerminalPane(props: AgentTerminalPaneProps) {
   useEffect(() => {
     if (!coreAvailable()) return;
     let disposed = false;
-    void terminalStore.init().then(() => { if (!disposed) setReady(true); });
+    void terminalStore.init().then(() => { if (!disposed) setReady(true); }).catch(() => {
+      if (!disposed) setError('Could not connect to the desktop terminal. Open Alisa Studio to launch agents.');
+    });
     return () => { disposed = true; };
   }, []);
 
@@ -184,6 +189,7 @@ export function AgentTerminalPane(props: AgentTerminalPaneProps) {
   }, [ready, sessions, panes, focusedPane, updatePanes]);
 
   const select = useCallback((id: string) => {
+    setLauncherOpen(false);
     const next = [...panes];
     const existing = next.indexOf(id);
     if (existing >= 0) {
@@ -194,6 +200,13 @@ export function AgentTerminalPane(props: AgentTerminalPaneProps) {
     next[Math.min(focusedPane, Math.max(0, next.length - 1))] = id;
     updatePanes(next);
   }, [panes, focusedPane, updatePanes]);
+
+  useEffect(() => {
+    if (!focusRequest || !ready || !sessions.some(entry => entry.id === focusRequest)) return;
+    setLauncherOpen(false);
+    select(focusRequest);
+    onFocusRequestDone?.();
+  }, [focusRequest, onFocusRequestDone, ready, select, sessions]);
 
   /** Show `count` terminals: running hidden sessions fill new slots first, then new shells. */
   const setLayout = useCallback(async (count: number) => {
@@ -231,6 +244,12 @@ export function AgentTerminalPane(props: AgentTerminalPaneProps) {
     };
   }, [menuOpen]);
 
+  const selectedId = panes[focusedPane];
+  useEffect(() => {
+    if (selectedId) document.querySelector('[data-terminal-id="' + CSS.escape(selectedId) + '"]')
+      ?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }, [selectedId]);
+
   const installed = (agents ?? []).filter(agent => agent.installed);
   const missing = (agents ?? []).filter(agent => !agent.installed);
   const refreshAgents = useCallback(() => {
@@ -244,10 +263,10 @@ export function AgentTerminalPane(props: AgentTerminalPaneProps) {
         <div className="tab-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
           {sessions.map(entry => {
             const shown = panes.includes(entry.id);
-            const label = entry.info.label || (entry.info.agent ? entry.info.agent : 'Shell');
+            const label = terminalLabel(entry, sessions);
             return (
               <div
-                key={entry.id}
+                key={entry.id} data-terminal-id={entry.id}
                 className={'group flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 ' + (shown ? 'border-white/15 bg-white/[0.07] text-slate-100' : 'border-transparent text-slate-500 hover:bg-white/[0.04] hover:text-slate-300')}
                 title={`${label} — ${statusText(entry)}`}
               >
@@ -262,6 +281,7 @@ export function AgentTerminalPane(props: AgentTerminalPaneProps) {
               </div>
             );
           })}
+        </div>
           <div ref={menuRef} className="relative shrink-0">
             <button
               type="button"
@@ -274,7 +294,7 @@ export function AgentTerminalPane(props: AgentTerminalPaneProps) {
               {starting ? `starting ${starting}…` : 'New'}
             </button>
             {menuOpen && (
-              <div className="absolute left-0 top-6 z-30 w-56 overflow-hidden rounded-lg border border-white/10 bg-[#141924] py-1 text-[11px] shadow-xl">
+              <div className="absolute right-0 top-6 z-30 max-h-[55vh] w-56 overflow-y-auto rounded-lg border border-white/10 bg-[#141924] py-1 text-[11px] shadow-xl">
                 <button type="button" onClick={() => { setMenuOpen(false); setLauncherOpen(true); }} data-open-launcher className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/[0.06]">
                   <LayoutGrid className="h-3.5 w-3.5 text-pink-300" /> All agents and options…
                 </button>
@@ -329,7 +349,6 @@ export function AgentTerminalPane(props: AgentTerminalPaneProps) {
               </div>
             )}
           </div>
-        </div>
         <span className="hidden min-w-0 max-w-[30%] truncate text-slate-600 md:inline" title={cwdLabel}>{cwdLabel}</span>
         <div className="flex shrink-0 items-center rounded-md border border-white/[0.08]" role="group" aria-label="Terminal layout">
           {([[1, Square, 'One terminal'], [2, Columns2, 'Two side by side'], [3, Columns3, 'Three side by side'], [4, Grid2x2, 'Four in a grid']] as const).map(([count, Icon, label]) => (
@@ -390,7 +409,7 @@ export function AgentTerminalPane(props: AgentTerminalPaneProps) {
         </div>
       )}
 
-      <div className={'grid min-h-0 flex-1 ' + (showLauncher ? '' : paneGridClass(panes.length) + (panes.length > 1 ? ' gap-px bg-white/[0.07]' : ''))} data-panes={showLauncher ? 0 : panes.length}>
+      <div className={'relative grid min-h-0 flex-1 ' + (showLauncher ? '' : paneGridClass(panes.length) + (panes.length > 1 ? ' gap-px bg-white/[0.07]' : ''))} data-panes={showLauncher ? 0 : panes.length}>
         {showLauncher && (
           <AgentLauncher
             agents={agents}
@@ -415,6 +434,7 @@ export function AgentTerminalPane(props: AgentTerminalPaneProps) {
             <Loader2 className="h-3.5 w-3.5 animate-spin" /> {ready ? 'Opening…' : 'Connecting to the terminal…'}
           </div>
         )}
+        {!showLauncher && panes.length > 1 && <PaneDividers key={panes.length} count={panes.length} />}
         {!showLauncher && panes.map((id, index) => {
           const entry = sessions.find(item => item.id === id);
           if (!entry) return null;

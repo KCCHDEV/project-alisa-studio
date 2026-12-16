@@ -192,7 +192,7 @@ export function FileViewer(props: FileViewerProps) {
 
   return (
     <div className="absolute inset-0 z-20 flex flex-col bg-[#0b0d12]" data-file-viewer={path}>
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-white/[0.08] bg-[#11151d] px-3">
+      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-white/[0.08] bg-[#11151d] px-3" data-studio-art="archive">
         <FileCode2 className="h-3.5 w-3.5 shrink-0 text-sky-300" />
         <span className="min-w-0 truncate font-mono text-[11px] text-slate-200" title={absolutePath(rootPath, path)}>{path}</span>
         {status && <span className="shrink-0 rounded bg-amber-300/15 px-1 font-mono text-[9px] text-amber-200">{status.trim() || status}</span>}

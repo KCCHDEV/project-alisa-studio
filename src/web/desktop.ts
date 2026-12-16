@@ -76,20 +76,48 @@ export const desktopAPI: DesktopAPI = {
     // No-op on modern desktop
   },
 
-  async checkForUpdates(): Promise<DesktopUpdateState> {
-    const state: DesktopUpdateState = {
-      status: 'dev',
-      message: 'Automatic updates are not configured for this build. Check GitHub Releases manually.',
-    };
-    notifyUpdater(state);
-    return state;
-  },
-
-  async downloadUpdate(): Promise<DesktopUpdateState> {
+  async checkForUpdates() {
+    if (['checking', 'downloading', 'downloaded', 'installing'].includes(currentState.status)) return currentState;
+    notifyUpdater({ status: 'checking' });
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const result = await invoke<{ version: string; notes?: string } | null>('check_update');
+      notifyUpdater(result ? { status: 'available', ...result } : { status: 'not-available' });
+    } catch (error) {
+      notifyUpdater({ status: 'error', message: String(error) });
+    }
     return currentState;
   },
 
-  async installUpdate(): Promise<DesktopUpdateState> {
+  async downloadUpdate() {
+    if (currentState.status !== 'available') return currentState;
+    const { version } = currentState;
+    notifyUpdater({ ...currentState, status: 'downloading', received: 0 });
+    try {
+      const { invoke, Channel } = await import('@tauri-apps/api/core');
+      const progress = new Channel<[number, number | null]>();
+      progress.onmessage = ([received, total]) => {
+        if (currentState.status === 'downloading' && currentState.version === version) {
+          notifyUpdater({ ...currentState, received, percent: total ? Math.min(100, Math.floor(received * 100 / total)) : undefined });
+        }
+      };
+      await invoke('download_update', { version, progress });
+      notifyUpdater({ ...currentState, status: 'downloaded', percent: 100 });
+    } catch (error) {
+      notifyUpdater({ status: 'error', message: String(error) });
+    }
+    return currentState;
+  },
+
+  async installUpdate() {
+    if (currentState.status !== 'downloaded') return currentState;
+    notifyUpdater({ ...currentState, status: 'installing' });
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('install_update', { version: currentState.version });
+    } catch (error) {
+      notifyUpdater({ status: 'error', message: String(error) });
+    }
     return currentState;
   },
 

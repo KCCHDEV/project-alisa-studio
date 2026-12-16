@@ -8,6 +8,7 @@ export interface RunSnapshot {
   label: string;
   workspace: string;
   worktreeId?: string;
+  coordinator?: boolean;
   cwd: string;
   engine: WorktreeEngine;
   status: RunStatus;

@@ -33,6 +33,8 @@ import { AnnotationStore, formatAnnotationsForAgent } from './annotations.ts';
 import { CoordinatorService } from './coordinator-service.ts';
 import { runSuperAgent } from '../core/super-agent.ts';
 import { IntegrationsReader, routedOpenCodeModel, runtimeExecPlan } from './integrations.ts';
+import { projectCommands } from './project-commands.ts';
+import { quotaDetails, fetchQuota } from './omni-quota.ts';
 import { checkProvider, detectOmniRoute, migrateOmniRoutePreset, OMNIROUTE_DEFAULT_URL, testTarget } from './provider-check.ts';
 
 const PORT = Number(process.env.PORT || 3101);
@@ -626,6 +628,25 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/api/providers/omniroute/quota' && req.method === 'GET') {
+    const profile = currentConfig.providers.find(provider => provider.id === 'omniroute');
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    if (url.searchParams.get('details') === '1') {
+      if (!profile) {
+        res.end(JSON.stringify({ error: 'Configure OmniRoute in Settings' }));
+        return;
+      }
+      const details = await quotaDetails(profile, url.searchParams.get('range') || '7d', url.searchParams.get('refresh') === '1');
+      res.end(JSON.stringify(details));
+      return;
+    }
+    const quota = profile
+      ? await fetchQuota(profile).catch(() => ({ remaining: null, reason: 'OmniRoute unavailable' }))
+      : { remaining: null, reason: 'Configure OmniRoute in Settings' };
+    res.end(JSON.stringify(quota));
+    return;
+  }
+
   // Find a running OmniRoute on this computer (its default port first).
   if (url.pathname === '/api/providers/detect' && req.method === 'GET') {
     try {
@@ -1013,6 +1034,23 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/api/commands' && req.method === 'GET') {
+    try {
+      const root = await checkoutRoot(url.searchParams.get('worktreeId'));
+      const commands = projectCommands(root);
+      const skills = discoverSkills(root, integrations.pluginSkills(currentConfig.workspaceDir))
+        .filter(skill => !/^user-invocable:\s*false\s*$/mi.test(skill.content))
+        .map(skill => ({ id: skill.name.toLowerCase(), skill: skill.name, group: 'Skill', detail: skill.description.slice(0, 180),
+          args: '[task]', prompt: 'Apply the ' + JSON.stringify(skill.name) + ' skill to this task.' }));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ commands: [...commands, ...skills] }));
+    } catch {
+      res.writeHead(400);
+      res.end(JSON.stringify({ error: 'Could not read commands in this checkout' }));
+    }
+    return;
+  }
+
   if (url.pathname === '/api/skills' && req.method === 'GET') {
     const skills = discoverSkills(currentConfig.workspaceDir, integrations.pluginSkills(currentConfig.workspaceDir)).map(({ content, ...entry }) => entry);
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1257,10 +1295,11 @@ const server = http.createServer(async (req, res) => {
   }
   if (url.pathname === '/api/coordinator' && req.method === 'GET') {
     try {
-      const agents = await detectCliAgents({ cwd: currentConfig.workspaceDir, includeVersions: false, verifyYolo: false });
+      const workspace = currentConfig.workspaceDir;
+      const agents = await detectCliAgents({ cwd: workspace, includeVersions: false, verifyYolo: false });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
-        workers: coordinatorService.listWorkers(),
+        workers: coordinatorFor(workspace).listWorkers(),
         capacity: orchestrator.capacity,
         activeRuns: orchestrator.activeCount,
         yoloMode: currentConfig.yoloMode === true,
@@ -1281,7 +1320,7 @@ const server = http.createServer(async (req, res) => {
         includeBuild: z.boolean().optional(),
         timeoutMs: z.number().int().min(5000).max(1800000).optional(),
       }).parse(JSON.parse(body || '{}'));
-      const report = await coordinatorService.verify(data);
+      const report = await coordinatorFor(currentConfig.workspaceDir).verify(data);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(report));
     } catch (err: any) {
@@ -1306,13 +1345,14 @@ const server = http.createServer(async (req, res) => {
   }
   if (url.pathname === '/api/worktrees' && req.method === 'GET') {
     try {
-      const info = await worktrees.repoInfo(currentConfig.workspaceDir);
-      const records = info.repoRoot ? await worktrees.list(currentConfig.workspaceDir) : [];
+      const workspace = currentConfig.workspaceDir;
+      const info = await worktrees.repoInfo(workspace);
+      const records = info.repoRoot ? await worktrees.list(workspace) : [];
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         ...info,
         worktrees: records,
-        runs: orchestrator.active(),
+        runs: orchestrator.active().filter(run => run.workspace === workspace),
         capacity: orchestrator.capacity,
       }));
     } catch (err: any) {
@@ -1529,7 +1569,11 @@ const server = http.createServer(async (req, res) => {
         id: z.string().trim().min(1).max(120),
         deleteBranch: z.boolean().optional(),
       }).parse(JSON.parse(body));
-      const result = await worktrees.remove({ workspace: currentConfig.workspaceDir, id: data.id, deleteBranch: data.deleteBranch === true });
+      const workspace = currentConfig.workspaceDir;
+      if (orchestrator.active().some(run => run.workspace === workspace && run.worktreeId === data.id)) {
+        throw new Error('Stop the agent in this worktree before removing it');
+      }
+      const result = await worktrees.remove({ workspace, id: data.id, deleteBranch: data.deleteBranch === true });
       annotationsStore.clear(data.id);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));
@@ -1560,6 +1604,11 @@ const server = http.createServer(async (req, res) => {
       });
       const data = z.object({ sessionId: z.string().trim().min(1).max(120), goal: goalSchema.nullable() }).parse(JSON.parse(body));
       const session = sessions.get(currentConfig.workspaceDir, data.sessionId);
+      if (orchestrator.active().some(run => run.sessionId === session.id && run.workspace === currentConfig.workspaceDir)) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'This chat is running a task. Wait for it to finish before editing the goal.' }));
+        return;
+      }
       const goal: Goal | undefined = data.goal === null ? undefined : {
         id: data.goal.id || `goal_${Date.now()}`,
         title: data.goal.title,
@@ -1828,22 +1877,39 @@ const annotationsStore = new AnnotationStore(RUNTIME_DIR);
  * coordinator-specific bookkeeping (worker started/updated/merged, verification
  * results), which the sockets know nothing about.
  */
-const coordinatorListeners = new Set<(event: Record<string, any>) => void>();
+const workspaceListeners = new Set<(workspace: string, channel: string, event: Record<string, any>) => void>();
+const workspaceApprovals = new Map<string, { workspace: string; channel: string; event: Record<string, any> }>();
 
-function broadcastCoordinator(event: unknown) {
+function broadcastWorkspace(workspace: string, channel: string, event: unknown) {
   if (!event || typeof event !== 'object') return;
-  for (const listener of [...coordinatorListeners]) {
-    try { listener(event as Record<string, any>); } catch { /* A bad listener must not break a run. */ }
+  for (const listener of [...workspaceListeners]) {
+    try { listener(workspace, channel, event as Record<string, any>); } catch { /* A bad listener must not break a run. */ }
   }
+}
+
+function workspaceRunEvents(workspace: string, channel: string, runId: string, coordinatorWorker = false): TaskBroadcast {
+  return event => {
+    const frame: Record<string, any> = { ...event, runId, coordinatorWorker };
+    if (frame.type === 'approval_requested') {
+      workspaceApprovals.set(frame.resolveId, { workspace, channel, event: frame });
+    } else if (frame.type === 'approval_resolved') {
+      workspaceApprovals.delete(frame.resolveId);
+    }
+    broadcastWorkspace(workspace, channel, frame);
+    if (coordinatorWorker && (frame.type === 'approval_requested' || frame.type === 'approval_resolved')) {
+      broadcastWorkspace(workspace, 'coordinator', frame);
+    }
+  };
 }
 
 /** Pending approval prompts, shared by every run so a reply can arrive on any socket. */
 const approvalResolvers = new Map<string, (approved: boolean) => void>();
 
-function latestTaskStateForWorkspace(workspace: string): TaskStateEvent | undefined {
+function latestTaskStateForWorkspace(workspace: string, sessionId?: string): TaskStateEvent | undefined {
   let latest: TaskStateEvent | undefined;
-  for (const entry of activeTaskStates.values()) {
-    if (entry.workspace !== workspace) continue;
+  for (const [id, entry] of activeTaskStates) {
+    if (entry.workspace !== workspace || orchestrator.snapshot(id)?.worktreeId) continue;
+    if (sessionId && entry.state.sessionId !== sessionId) continue;
     if (!latest || entry.state.startedAt >= latest.startedAt) latest = entry.state;
   }
   return latest;
@@ -1862,7 +1928,13 @@ type TaskBroadcast = (event: AgentEvent | SessionSavedEvent | TaskStateEvent | R
 function createApprovalRequester(broadcast: TaskBroadcast, runId?: string) {
   return (action: string, details: Record<string, unknown>, signal: AbortSignal) => new Promise<boolean>(resolve => {
     const resolveId = crypto.randomUUID();
-    const finish = (approved: boolean) => { approvalResolvers.delete(resolveId); signal.removeEventListener('abort', cancel); clearTimeout(timer); resolve(approved); };
+    const finish = (approved: boolean) => {
+      approvalResolvers.delete(resolveId);
+      signal.removeEventListener('abort', cancel);
+      clearTimeout(timer);
+      broadcast({ type: 'approval_resolved', resolveId, runId });
+      resolve(approved);
+    };
     const cancel = () => finish(false);
     const timer = setTimeout(cancel, 5 * 60 * 1000);
     approvalResolvers.set(resolveId, finish);
@@ -1897,7 +1969,7 @@ export interface SessionTaskParams {
  */
 async function executeSessionTask(params: SessionTaskParams): Promise<{ status: RunStatus; detail: string }> {
   const { workspace, cwd, sessionId, prompt, mode, model, swarm, skills, broadcast, signal } = params;
-  const session = sessions.get(workspace, sessionId);
+  const session = sessions.get(cwd, sessionId);
   const useYolo = currentConfig.yoloMode === true;
   const contextWindow = contextWindowForModel(currentConfig.activeProviderId, model);
   const effectiveRetries = typeof currentConfig.maxRetries === 'number'
@@ -1931,6 +2003,11 @@ async function executeSessionTask(params: SessionTaskParams): Promise<{ status: 
   let swarmRunner: SwarmRunner | undefined;
   const activeAgents: Agent[] = [];
   const requestApproval = createApprovalRequester(broadcast, params.runId);
+  const cancel = () => {
+    swarmRunner?.abort();
+    for (const worker of activeAgents) worker.abort();
+  };
+  signal.addEventListener('abort', cancel, { once: true });
 
   const handleAgentEvent = (event: AgentEvent) => {
     if (event.type === 'status_change') {
@@ -1976,7 +2053,7 @@ async function executeSessionTask(params: SessionTaskParams): Promise<{ status: 
       let supervisorRound = 0;
       let currentPrompt = prompt;
 
-      while (true) {
+      while (!signal.aborted) {
         if (swarm) {
           swarmRunner = new SwarmRunner({
             cwd,
@@ -2025,7 +2102,8 @@ async function executeSessionTask(params: SessionTaskParams): Promise<{ status: 
         if (isCancelled || supervisorRound >= maxSupervisorRounds) break;
 
         // Supervisor completion check ("ไล่เช็คงานยังไม่เสร็จก็สั่งงานต่อให้ไปอัตโนมัติ")
-        const assessment = await supervisor.assessCompletion(prompt, session.messages, session.goal);
+        const assessment = await supervisor.assessCompletion(prompt, session.messages, session.goal, signal);
+        if (signal.aborted) break;
         if (assessment.needsContinuation && assessment.nextDirective) {
           supervisorRound += 1;
           const directive = assessment.nextDirective;
@@ -2055,10 +2133,11 @@ async function executeSessionTask(params: SessionTaskParams): Promise<{ status: 
         break;
       }
     } finally {
-      const finalStatus = swarmRunner
+      const finalStatus = signal.aborted ? 'idle' : swarmRunner
         ? (taskState.status || 'done')
         : (agent?.getStatus() || (taskState.status ?? 'error'));
-      const finalDetail = taskState.detail || (finalStatus === 'done' ? 'Completed' : finalStatus === 'idle' ? 'Cancelled' : 'Task completed');
+      const finalDetail = signal.aborted ? 'Stopped by user' : taskState.detail ||
+        (finalStatus === 'done' ? 'Completed' : finalStatus === 'idle' ? 'Cancelled' : 'Task completed');
       const durationMs = Math.max(0, Date.now() - startedAt);
       const completedAt = Date.now();
       const lastRun: SavedRun = { status: finalStatus, detail: finalDetail, durationMs, completedAt };
@@ -2089,7 +2168,7 @@ async function executeSessionTask(params: SessionTaskParams): Promise<{ status: 
     return { status: agent?.getStatus() === 'done' ? 'done' : 'error', detail: message };
   } finally {
     runOutcomes.delete(params.runId);
-    for (const worker of activeAgents) worker.abort();
+    signal.removeEventListener('abort', cancel);
   }
 }
 
@@ -2121,7 +2200,7 @@ export interface CliTaskParams {
 async function executeCliTask(params: CliTaskParams): Promise<{ status: RunStatus; detail: string }> {
   const { workspace, cwd, sessionId, prompt, agentId, model, broadcast, signal } = params;
   const definition = requireCliAgent(agentId);
-  const session = sessions.get(workspace, sessionId);
+  const session = sessions.get(cwd, sessionId);
   const useYolo = currentConfig.yoloMode === true;
   const startedAt = Date.now();
   // Claude Code is routed through Alisa when this project turned it on, or
@@ -2262,70 +2341,81 @@ function truncatedLabel(truncated: boolean, fallback: string): string {
  * One agent whose tools include delegating work to other agents and running the
  * project's checks. All git and process knowledge stays in `CoordinatorService`.
  */
-const coordinatorService = new CoordinatorService({
-  resolveWorkspace: () => currentConfig.workspaceDir,
-  worktrees,
-  startWorker: request => {
-    const workspace = currentConfig.workspaceDir;
-    const cwd = worktrees.get(request.worktreeId)?.path ?? workspace;
-    const model = request.model?.trim() || currentConfig.model;
-    const { run, finished } = orchestrator.start({
-      workspace,
-      cwd,
-      sessionId: `worker:${request.worktreeId}`,
-      prompt: request.prompt,
-      model,
-      mode: 'code',
-      engine: request.engine,
-      label: request.title,
-      worktreeId: request.worktreeId,
-      swarm: false,
-      runner: context => (request.engine === 'cli'
-        ? executeCliTask({
-          runId: context.runId,
-          signal: context.signal,
-          workspace,
-          cwd,
-          sessionId: `worker:${request.worktreeId}`,
-          prompt: request.prompt,
-          agentId: request.cliAgentId ?? '',
-          model: request.model,
-          broadcast: () => undefined,
-        })
-        : executeSessionTask({
-          runId: context.runId,
-          signal: context.signal,
-          workspace,
-          cwd,
-          sessionId: `worker:${request.worktreeId}`,
-          prompt: request.prompt,
-          mode: 'code',
-          model,
-          swarm: false,
-          skills: [],
-          maxSupervisorRounds: 0,
-          broadcast: () => undefined,
-        })),
-    });
-    return { runId: run.id, finished: finished.then(() => undefined) };
-  },
-  inspectRun: runId => {
-    const snapshot = orchestrator.snapshot(runId);
-    if (!snapshot) return undefined;
-    const status = snapshot.status === 'done' ? 'done'
-      : snapshot.status === 'error' ? 'error'
-        : snapshot.status === 'cancelled' ? 'cancelled'
-          : 'running';
-    return { status, detail: snapshot.detail, startedAt: snapshot.startedAt, completedAt: snapshot.completedAt };
-  },
-  // The worker transcript lives in the shared session store; the coordinator only
-  // needs the last thing the worker said about itself.
-  readRunSummary: runId => {
-    const snapshot = orchestrator.recent(40).find(entry => entry.id === runId);
-    return snapshot?.detail ?? '';
-  },
-  onEvent: event => broadcastCoordinator(event),
-});
+const coordinators = new Map<string, CoordinatorService>();
+
+function coordinatorFor(workspace: string): CoordinatorService {
+  const existing = coordinators.get(workspace);
+  if (existing) return existing;
+  const coordinator = new CoordinatorService({
+    workspace,
+    worktrees,
+    availableSlots: () => Math.max(0, orchestrator.capacity - orchestrator.activeCount),
+    startWorker: request => {
+      const worktree = worktrees.get(request.worktreeId);
+      if (!worktree) throw new Error('Worker checkout no longer exists');
+      const cwd = worktree.path;
+      const sessionId = sessions.get(cwd).id;
+      const model = request.model?.trim() || currentConfig.model;
+      const { run, finished } = orchestrator.start({
+        workspace,
+        cwd,
+        sessionId,
+        prompt: request.prompt,
+        model,
+        mode: 'code',
+        engine: request.engine,
+        label: request.title,
+        worktreeId: request.worktreeId,
+        swarm: false,
+        runner: context => (request.engine === 'cli'
+          ? executeCliTask({
+            runId: context.runId,
+            signal: context.signal,
+            workspace,
+            cwd,
+            sessionId,
+            prompt: request.prompt,
+            agentId: request.cliAgentId ?? '',
+            model: request.model,
+            broadcast: workspaceRunEvents(workspace, request.worktreeId, context.runId, true),
+          })
+          : executeSessionTask({
+            runId: context.runId,
+            signal: context.signal,
+            workspace,
+            cwd,
+            sessionId,
+            prompt: request.prompt,
+            mode: 'code',
+            model,
+            swarm: false,
+            skills: [],
+            maxSupervisorRounds: 0,
+            broadcast: workspaceRunEvents(workspace, request.worktreeId, context.runId, true),
+          })),
+      });
+      return { runId: run.id, finished: finished.then(() => undefined) };
+    },
+    inspectRun: runId => {
+      const snapshot = orchestrator.snapshot(runId) ?? orchestrator.recent().find(run => run.id === runId);
+      if (!snapshot) return undefined;
+      const status = snapshot.status === 'done' ? 'done'
+        : snapshot.status === 'error' ? 'error'
+          : snapshot.status === 'cancelled' ? 'cancelled'
+            : 'running';
+      return { status, detail: snapshot.detail, startedAt: snapshot.startedAt, completedAt: snapshot.completedAt };
+    },
+    readRunSummary: runId => {
+      const run = orchestrator.snapshot(runId) ?? orchestrator.recent().find(entry => entry.id === runId);
+      if (!run) return '';
+      return sessions.get(run.cwd, run.sessionId).messages.reverse()
+        .find(message => message.role === 'assistant' && message.content.trim())?.content ?? run.detail;
+    },
+    onEvent: event => broadcastWorkspace(workspace, 'coordinator', event),
+  });
+  coordinators.set(workspace, coordinator);
+  return coordinator;
+}
 
 // WebSocket Server
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 1024 * 1024, verifyClient: ({ origin, req }: { origin: string; req: http.IncomingMessage }) => (!origin || trustedOrigins.has(origin)) && trustedHost(req.headers.host) });
@@ -2354,15 +2444,51 @@ wss.on('connection', (ws: WebSocket) => {
   };
   // Runs outlive the socket, so every connected view sees orchestrator activity.
   const detachOrchestrator = orchestrator.attach(event => broadcast(event as Record<string, any>));
-  coordinatorListeners.add(broadcast);
+  let subscription: { workspace: string; channel: string } | undefined;
+  const receiveWorkspace = (workspace: string, channel: string, event: Record<string, any>) => {
+    if (subscription?.workspace === workspace && subscription.channel === channel) broadcast(event);
+  };
+  workspaceListeners.add(receiveWorkspace);
   ws.on('message', async (data) => {
     let msg: any;
     try {
       msg = JSON.parse(data.toString());
       if (msg.type === 'approval_response') { approvalResolvers.get(msg.resolveId)?.(msg.approved === true); return; }
       if (msg.type === 'abort_task') {
-        if (activeRunId) orchestrator.abort(activeRunId, 'Stopped by user');
-        else orchestrator.abortAll('Stopped by user');
+        const target = typeof msg.runId === 'string' ? msg.runId : activeRunId;
+        if (target && orchestrator.snapshot(target)?.workspace === currentConfig.workspaceDir) {
+          orchestrator.abort(target, 'Stopped by user');
+        }
+        return;
+      }
+      if (msg.type === 'orchestrator_request') {
+        broadcast({ type: 'orchestrator_snapshot', runs: orchestrator.active() });
+        return;
+      }
+      if (msg.type === 'subscribe_workspace_run') {
+        const channel = msg.channel;
+        if (typeof channel === 'string' && channel.length <= 120) {
+          const workspace = currentConfig.workspaceDir;
+          subscription = { workspace, channel };
+          broadcast({ type: 'orchestrator_snapshot', runs: orchestrator.active() });
+          for (const approval of workspaceApprovals.values()) {
+            if (approval.workspace === workspace && (approval.channel === channel ||
+              (channel === 'coordinator' && approval.event.coordinatorWorker))) broadcast(approval.event);
+          }
+          if (channel === 'main') {
+            const session = sessions.get(workspace);
+            const messages = session.messages.filter(message => message.role === 'user' || message.role === 'assistant').slice(-60);
+            broadcast({ type: 'workspace_transcript', channel, messages, detail: session.lastRun?.detail });
+          } else if (channel !== 'coordinator') {
+            const record = worktrees.get(channel);
+            if (!record) return;
+            const { meta } = await worktrees.resolvePath(workspace, record.id);
+            if (subscription?.workspace !== workspace || subscription.channel !== channel) return;
+            const session = sessions.get(meta.path);
+            const messages = session.messages.filter(message => message.role === 'user' || message.role === 'assistant').slice(-60);
+            broadcast({ type: 'workspace_transcript', channel, messages, detail: session.lastRun?.detail });
+          }
+        }
         return;
       }
       // Integrated terminals are hosted by the Rust core (alisa-core terminal.rs)
@@ -2372,47 +2498,53 @@ wss.on('connection', (ws: WebSocket) => {
         if (orchestrator.isWorkspaceBusy(currentConfig.workspaceDir)) throw new Error('A task is already running in this workspace');
         const goal = msg.goal.trim();
         const workspace = currentConfig.workspaceDir;
+        const model = typeof msg.model === 'string' && msg.model.trim() ? msg.model.trim() : currentConfig.model;
+        if (!model || model.length > 240) throw new Error('Model must be a non-empty identifier');
         const session = sessions.get(workspace, msg.sessionId);
         const useYolo = currentConfig.yoloMode === true;
-        const contextWindow = contextWindowForModel(currentConfig.activeProviderId, currentConfig.model);
+        subscription = { workspace, channel: 'coordinator' };
+        const contextWindow = contextWindowForModel(currentConfig.activeProviderId, model);
         const startedAt = Date.now();
         let taskState: TaskStateEvent = {
           type: 'task_state',
           sessionId: session.id,
           status: 'thinking',
           detail: 'Starting the Super Agent',
-          model: currentConfig.model,
+          model,
           mode: 'code',
           startedAt,
           yolo: useYolo,
           swarm: false,
         };
-        activeTaskStates.set('super', { workspace, state: taskState });
-        broadcast({ ...taskState, runId: 'super' });
-
         const { run, finished } = orchestrator.start({
           workspace,
           cwd: workspace,
           sessionId: session.id,
           prompt: goal,
-          model: currentConfig.model,
+          model,
           mode: 'code',
           engine: 'alisa',
           label: 'Super Agent',
+          coordinator: true,
           swarm: false,
           exclusiveWorkspace: true,
           runner: async context => {
+            const publish = workspaceRunEvents(workspace, 'coordinator', context.runId);
+            publish(taskState);
             const agents = await detectCliAgents({ cwd: workspace, includeVersions: false, verifyYolo: false });
             const result = await runSuperAgent({
               cwd: workspace,
               sessionId: session.id,
               goal,
-              coordinator: coordinatorService,
+              coordinator: coordinatorFor(workspace),
+              signal: context.signal,
+              stopWorker: id => { orchestrator.abort(id, 'Coordinator stopped'); },
+              requestApproval: createApprovalRequester(publish, context.runId),
               workspace,
-              maxParallel: orchestrator.capacity,
+              maxParallel: Math.max(0, orchestrator.capacity - 1),
               cliAgents: agents.filter(agent => agent.installed).map(agent => ({ id: agent.id, label: agent.label })),
               autoApprove: useYolo,
-              llmConfig: { ...currentConfig, model: currentConfig.model, fallbackModels: fallbackModelsFor(currentConfig.model) },
+              llmConfig: { ...currentConfig, model, fallbackModels: fallbackModelsFor(model) },
               pluginSkills: integrations.pluginSkills(workspace),
               alwaysOnRules: integrations.alwaysOnRules(workspace),
               contextWindow,
@@ -2421,9 +2553,9 @@ wss.on('connection', (ws: WebSocket) => {
               onEvent: event => {
                 if (event.type === 'status_change') {
                   taskState = { ...taskState, status: event.status, detail: event.detail || taskState.detail };
-                  activeTaskStates.set('super', { workspace, state: taskState });
+                  context.update('running', taskState.detail ?? 'Super Agent running');
                 }
-                broadcast({ ...event, runId: 'super' });
+                publish(event);
               },
             });
 
@@ -2434,15 +2566,13 @@ wss.on('connection', (ws: WebSocket) => {
               ? `Super Agent finished after ${result.workersStarted} worker${result.workersStarted === 1 ? '' : 's'}`
               : result.detail;
 
-            for (const message of result.messages) {
-              if (message.role === 'user') continue;
-              session.messages.push(message);
-            }
+            session.messages.push(
+              { id: crypto.randomUUID(), role: 'user', content: goal, timestamp: startedAt },
+              ...result.messages.filter(message => message.role === 'assistant' && message.content.trim() && !message.tool_calls?.length),
+            );
             session.lastRun = { status, detail, durationMs, completedAt };
             sessions.save(session);
-            activeTaskStates.delete('super');
-            broadcast({ type: 'session_saved', sessionId: session.id, status, detail, durationMs, completedAt });
-            void context.update(result.status === 'done' ? 'done' : result.status === 'cancelled' ? 'cancelled' : 'error', detail);
+            publish({ type: 'session_saved', sessionId: session.id, status, detail, durationMs, completedAt });
             return { status: result.status === 'done' ? 'done' : result.status === 'cancelled' ? 'cancelled' : 'error', detail };
           },
         });
@@ -2454,9 +2584,7 @@ wss.on('connection', (ws: WebSocket) => {
       if (msg.type !== 'start_task') return;
       if (typeof msg.prompt !== 'string' || !msg.prompt.trim()) throw new Error('Prompt is required');
       const workspace = currentConfig.workspaceDir;
-      const session = sessions.get(workspace, msg.sessionId);
       const supportedModes = new Set<AgentMode>(['ask', 'plan', 'code', 'auto']);
-      const mode: AgentMode = supportedModes.has(msg.mode) ? msg.mode : (session.mode || 'code');
       const requestedModel = typeof msg.model === 'string' && msg.model.trim()
         ? msg.model.trim()
         : currentConfig.model;
@@ -2475,9 +2603,19 @@ wss.on('connection', (ws: WebSocket) => {
         worktreeId = resolved.meta.id;
         label = resolved.meta.title;
       }
+      const session = sessions.get(cwd, worktreeId ? undefined : msg.sessionId);
+      const mode: AgentMode = supportedModes.has(msg.mode) ? msg.mode : (session.mode || 'code');
 
       const useSwarm = msg.swarm === true;
       const useCliEngine = msg.engine === 'cli';
+      const taskEvents = (runId: string): TaskBroadcast => {
+        const channel = worktreeId ?? 'main';
+        const publish = workspaceRunEvents(workspace, channel, runId);
+        return event => {
+          if (subscription?.workspace !== workspace || subscription.channel !== channel) broadcast({ ...event, runId });
+          publish(event);
+        };
+      };
       const { run, finished } = orchestrator.start({
         workspace,
         cwd,
@@ -2500,7 +2638,7 @@ wss.on('connection', (ws: WebSocket) => {
             prompt,
             agentId: typeof msg.cliAgentId === 'string' ? msg.cliAgentId : '',
             model: typeof msg.cliModel === 'string' ? msg.cliModel : undefined,
-            broadcast,
+            broadcast: taskEvents(context.runId),
           })
           : executeSessionTask({
             runId: context.runId,
@@ -2514,7 +2652,7 @@ wss.on('connection', (ws: WebSocket) => {
             swarm: useSwarm,
             skills: skillNames,
             maxSupervisorRounds: typeof msg.maxSupervisorRounds === 'number' ? msg.maxSupervisorRounds : undefined,
-            broadcast,
+            broadcast: taskEvents(context.runId),
           })),
       });
       activeRunId = run.id;
@@ -2525,12 +2663,12 @@ wss.on('connection', (ws: WebSocket) => {
       });
       return;
     } catch (err: any) {
-      broadcast({ type: 'error', message: err.message || 'Task failed' });
+      broadcast({ type: 'error', message: err.message || 'Task failed', runId: undefined });
     }
   });
   ws.on('close', () => {
     detachOrchestrator();
-    coordinatorListeners.delete(broadcast);
+    workspaceListeners.delete(receiveWorkspace);
     // Runs deliberately outlive the socket so an agent keeps working when the UI
     // reloads; the dashboard reattaches to the orchestrator on reconnect.
   });

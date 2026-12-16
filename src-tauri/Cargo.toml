@@ -28,3 +28,4 @@ tauri = { version = "2.11.3", features = [] }
 tauri-plugin-log = "2"
 rfd = "0.17.2"
 alisa-core = { path = "crates/alisa-core" }
+tauri-plugin-updater = { version = "~2.12.0", default-features = false, features = ["rustls-tls"] }

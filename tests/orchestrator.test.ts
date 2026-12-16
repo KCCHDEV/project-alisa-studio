@@ -139,6 +139,24 @@ test('abort signals the runner and marks the run cancelled', async () => {
   expect(registry.abort(run.id)).toBe(false);
 });
 
+test('stopping an agent keeps its checkout reserved until the runner exits', async () => {
+  const registry = new OrchestratorRegistry();
+  const gate = deferred<{ status: RunStatus; detail: string }>();
+  const base = {
+    workspace: 'C:/repo', cwd: 'C:/worktree', worktreeId: 'wt-1', sessionId: 'session',
+    prompt: 'task', model: 'test-model', mode: 'code' as const, engine: 'alisa' as const,
+    runner: () => gate.promise,
+  };
+  const first = registry.start(base);
+  const sibling = registry.start({ ...base, worktreeId: 'wt-2', runner: () => gate.promise });
+  expect(registry.abort(first.run.id)).toBe(true);
+  expect(() => registry.start(base)).toThrow(/already running in this worktree/);
+  gate.resolve({ status: 'done', detail: 'Finished while stopping' });
+  expect((await first.finished).status).toBe('cancelled');
+  expect((await sibling.finished).status).toBe('done');
+  expect((await registry.start(base).finished).status).toBe('done');
+});
+
 test('a throwing runner becomes an error result instead of an unhandled rejection', async () => {
   const registry = new OrchestratorRegistry();
   const events: OrchestratorEvent[] = [];

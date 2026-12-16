@@ -10,6 +10,7 @@ export interface RunSnapshot {
   label: string;
   workspace: string;
   worktreeId?: string;
+  coordinator?: boolean;
   cwd: string;
   engine: RunEngine;
   status: RunStatus;
@@ -42,6 +43,7 @@ export interface StartRunOptions {
   engine: RunEngine;
   label?: string;
   worktreeId?: string;
+  coordinator?: boolean;
   swarm?: boolean;
   /**
    * Legacy single-flight guard. The main workspace keeps one run at a time so
@@ -152,6 +154,9 @@ export class OrchestratorRegistry {
     if (options.exclusiveWorkspace && this.isWorkspaceBusy(options.workspace)) {
       throw new Error('A task is already running in this workspace');
     }
+    if (options.worktreeId && this.active().some(run => run.workspace === options.workspace && run.worktreeId === options.worktreeId)) {
+      throw new Error('An agent is already running in this worktree');
+    }
 
     const runId = randomUUID();
     const snapshot: RunSnapshot = {
@@ -159,6 +164,7 @@ export class OrchestratorRegistry {
       label: options.label?.trim() || 'Main workspace',
       workspace: options.workspace,
       worktreeId: options.worktreeId,
+      coordinator: options.coordinator,
       cwd: options.cwd,
       engine: options.engine,
       status: 'running',
@@ -200,7 +206,8 @@ export class OrchestratorRegistry {
       let final: RunSnapshot = snapshot;
       try {
         const outcome = await options.runner(context);
-        final = this.finish(runId, outcome.status, outcome.detail) ?? final;
+        final = this.finish(runId, context.signal.aborted ? 'cancelled' : outcome.status,
+          context.signal.aborted ? String(context.signal.reason?.message ?? 'Stopped by user') : outcome.detail) ?? final;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         final = this.finish(runId, context.signal.aborted ? 'cancelled' : 'error', message) ?? final;
@@ -250,7 +257,7 @@ export class OrchestratorRegistry {
 
   abort(runId: string, reason = 'Stopped by user'): boolean {
     const run = this.runs.get(runId);
-    if (!run) return false;
+    if (!run || run.controller.signal.aborted) return false;
     if (run.snapshot.status === 'done' || run.snapshot.status === 'error' || run.snapshot.status === 'cancelled') return false;
     run.controller.abort(new Error(reason));
     // The runner resolves through its own abort handling; mark the detail now so

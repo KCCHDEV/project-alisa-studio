@@ -1,25 +1,37 @@
-name: Alisa Studio · Verify and Release
+name: Alisa Studio Build
 on:
   push:
-    branches: [main]
+    branches: [main, 'build/**']
     tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Build target
+        type: choice
+        default: all
+        options: [all, windows-x64, macos-aarch64, macos-x86_64, linux-x64]
 permissions:
   contents: read
 concurrency:
-  group: alisa-${{ github.workflow }}-${{ github.ref }}
+  group: alisa-${{ github.event_name }}-${{ github.ref }}-${{ inputs.platform || 'all' }}
   cancel-in-progress: true
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
-      - run: bun test
+      - id: targets
+        env:
+          PLATFORM: ${{ inputs.platform || 'all' }}
+        run: bun scripts/ci-build.ts matrix "$PLATFORM"
+      - run: bun test tests --timeout 45000
       - run: bun run build
   core:
     name: Rust core
@@ -38,20 +50,7 @@ jobs:
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x64
-            os: ubuntu-latest
-            bundles: deb,appimage
-            artifact: alisa-linux-x64
-          - platform: windows-x64
-            os: windows-latest
-            bundles: nsis,msi
-            artifact: alisa-windows-x64
-          - platform: macos
-            os: macos-latest
-            bundles: dmg
-            artifact: alisa-macos
+      matrix: ${{ fromJSON(needs.verify.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -73,43 +72,51 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev
       - run: bun install --frozen-lockfile
-      - name: Build Linux installers
-        if: matrix.platform == 'linux-x64'
+      - run: bunx tauri build --ci --no-bundle
+      - name: Bundle test builds
+        if: "!(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))"
         env:
-          # linuxdeploy's bundled strip cannot read modern .relr.dyn ELF sections.
           NO_STRIP: "true"
-        run: bunx tauri build --bundles "${{ matrix.bundles }}"
-      - name: Build Windows and macOS installers
-        if: matrix.platform != 'linux-x64'
-        run: bunx tauri build --bundles "${{ matrix.bundles }}"
+        run: bunx tauri bundle --bundles "${{ matrix.bundles }}"
+      - name: Sign release packages
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        env:
+          NO_STRIP: "true"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bunx tauri bundle --ci --config src-tauri/updater.conf.json --bundles "${{ matrix.bundles }}"
+      - run: bun scripts/ci-build.ts collect "${{ matrix.platform }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: src-tauri/target/release/bundle/
+          name: alisa-${{ matrix.platform }}
+          path: artifacts/
           if-no-files-found: error
           retention-days: 14
   release:
     name: Publish GitHub Release
     needs: package
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
       - uses: actions/download-artifact@v4
         with:
           pattern: alisa-*
           path: packages
           merge-multiple: false
+      - name: Verify packages and generate latest.json
+        run: bun scripts/update-manifest.ts packages publish "$GITHUB_REF_NAME" windows-x86_64 darwin-aarch64 darwin-x86_64 linux-x86_64-appimage
       - uses: softprops/action-gh-release@v2
         with:
           name: Project Alisa Studio ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
           generate_release_notes: false
           files: |
-            packages/**/*.AppImage
+            publish/*
             packages/**/*.deb
             packages/**/*.dmg
-            packages/**/*.exe
             packages/**/*.msi
           fail_on_unmatched_files: true

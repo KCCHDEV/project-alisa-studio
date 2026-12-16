@@ -138,7 +138,7 @@ export interface CoordinatorBridge {
   collectWorker(id: string): Promise<WorkerReport>;
   mergeWorker(request: MergeRequest): Promise<MergeReport>;
   removeWorker(id: string, deleteBranch: boolean): Promise<void>;
-  verify(request: VerifyRequest): Promise<VerifyReport>;
+  verify(request: VerifyRequest, signal?: AbortSignal): Promise<VerifyReport>;
   stopAll(): number;
 }
 

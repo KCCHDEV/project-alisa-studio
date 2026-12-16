@@ -41,19 +41,19 @@ export const delegateTaskTool: ToolDefinition<{ tasks: Array<{ title: string; pr
     }
 
     const started = [];
+    const failed: Array<{ title: string; reason: string }> = [];
     for (const task of args.tasks) {
-      started.push(await coordinator.delegate({
-        title: task.title,
-        prompt: task.prompt,
-        engine: task.engine,
-        cliAgentId: task.cliAgentId,
-        model: task.model,
-        reuseWorktreeId: task.reuseWorktreeId,
-      }));
+      context.signal?.throwIfAborted();
+      try {
+        started.push(await coordinator.delegate(task));
+      } catch (error) {
+        failed.push({ title: task.title, reason: error instanceof Error ? error.message : String(error) });
+      }
     }
 
     return {
       started: started.length,
+      failed,
       workers: started.map(worker => ({
         id: worker.id,
         worktreeId: worker.worktreeId,
@@ -62,7 +62,9 @@ export const delegateTaskTool: ToolDefinition<{ tasks: Array<{ title: string; pr
         branch: worker.branch,
         status: worker.status,
       })),
-      nextStep: 'Poll check_workers until these finish, then collect_worker for the ones you need, then merge_worker.',
+      nextStep: started.length
+        ? 'Poll check_workers until these finish, then collect_worker for the ones you need, then merge_worker.'
+        : 'Resolve the listed failures before delegating again.',
     };
   },
 };

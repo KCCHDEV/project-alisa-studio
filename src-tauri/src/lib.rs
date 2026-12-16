@@ -295,14 +295,38 @@ fn launch_claude_code(core: State<'_, Core>, project: String) -> Result<String, 
     })
 }
 
+mod updates;
+
+fn stop_services(app: &tauri::AppHandle) {
+    if let Some(terminals) = app.try_state::<Terminals>() {
+        terminals.0.dispose_all();
+    }
+    if let Some(core) = app.try_state::<Core>() {
+        core.0.stop();
+    }
+    if let Some(state) = app.try_state::<ServerProcess>() {
+        if let Ok(mut lock) = state.0.lock() {
+            if let Some(mut child) = lock.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let server_handle = Arc::new(Mutex::new(None));
     let server_handle_for_setup = server_handle.clone();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Pending::default())
         .manage(ServerProcess(server_handle))
         .invoke_handler(tauri::generate_handler![
+            updates::check_update,
+            updates::download_update,
+            updates::install_update,
             minimize_window,
             toggle_maximize_window,
             close_window,
@@ -401,21 +425,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
-                let app = window.app_handle();
-                if let Some(terminals) = app.try_state::<Terminals>() {
-                    terminals.0.dispose_all();
-                }
-                if let Some(core) = app.try_state::<Core>() {
-                    core.0.stop();
-                }
-                if let Some(state) = app.try_state::<ServerProcess>() {
-                    if let Ok(mut lock) = state.0.lock() {
-                        if let Some(mut child) = lock.take() {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                        }
-                    }
-                }
+                stop_services(window.app_handle());
             }
         })
         .run(tauri::generate_context!())

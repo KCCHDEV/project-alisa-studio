@@ -58,11 +58,11 @@ const IS_WINDOWS = typeof navigator !== 'undefined' && /Windows/i.test(navigator
 const FONT = "'Cascadia Mono', 'Cascadia Code', Consolas, 'JetBrains Mono', Menlo, monospace, 'Leelawadee UI', Tahoma";
 
 const THEME = {
-  background: '#080a0f',
-  foreground: '#d4d8e1',
-  cursor: '#f9a8d4',
-  cursorAccent: '#080a0f',
-  selectionBackground: '#f9a8d455',
+  background: '#0b162b',
+  foreground: '#ebece5',
+  cursor: '#f4cd81',
+  cursorAccent: '#0b162b',
+  selectionBackground: '#96caff45',
   black: '#1b1f29', red: '#f87171', green: '#4ade80', yellow: '#facc15',
   blue: '#60a5fa', magenta: '#f472b6', cyan: '#22d3ee', white: '#d4d8e1',
   brightBlack: '#5b6475', brightRed: '#fca5a5', brightGreen: '#86efac', brightYellow: '#fde047',
@@ -434,4 +434,10 @@ export function ownerStatus(entries: TerminalEntry[], owner: string): { status: 
       ? 'working'
       : pool.length ? 'idle' : null;
   return { status, agents };
+}
+
+export function terminalLabel(entry: TerminalEntry, sessions: readonly TerminalEntry[]) {
+  const label = (item: TerminalEntry) => item.info.label || item.info.agent || 'Shell';
+  const peers = sessions.filter(item => item.info.owner === entry.info.owner && label(item) === label(entry));
+  return peers.length > 1 ? label(entry) + ' #' + (peers.indexOf(entry) + 1) : label(entry);
 }

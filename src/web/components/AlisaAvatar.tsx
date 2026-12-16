@@ -32,7 +32,7 @@ export const AlisaAvatar: React.FC<AlisaAvatarProps> = ({
     >
       {!imgError ? (
         <img
-          src="./avatar.png"
+          src="./art/avatar.png"
           alt="Alisa"
           onError={() => setImgError(true)}
           className={`w-full h-full object-cover rounded-xl border border-[#38bdf8]/40 shadow-[0_0_10px_rgba(56,189,248,0.2)] transition-all ${

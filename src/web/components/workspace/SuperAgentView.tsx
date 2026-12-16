@@ -11,6 +11,8 @@ import {
 } from 'lucide-react';
 import { API_BASE, WS_URL } from '../WorktreeTile.tsx';
 import type { SuperAgentWorker } from './AgentChatPane.tsx';
+import type { RunSnapshot } from '../../orchestrator-types';
+import { AgentApproval, type PendingAgentApproval } from './AgentApproval';
 
 interface VerificationCheck {
   kind: string;
@@ -32,6 +34,7 @@ interface ChatLine {
 }
 
 interface SuperAgentViewProps {
+  workspace: string;
   sessionId: string;
   model: string;
   yoloMode: boolean;
@@ -46,13 +49,16 @@ interface SuperAgentViewProps {
  * interleave with a worker's stream in the workspace view.
  */
 export function SuperAgentView(props: SuperAgentViewProps) {
-  const { sessionId, model, yoloMode, onNotice, onClose } = props;
+  const { workspace, sessionId, model, yoloMode, onNotice, onClose } = props;
   const [goal, setGoal] = useState('');
   const [lines, setLines] = useState<ChatLine[]>([]);
   const [workers, setWorkers] = useState<SuperAgentWorker[]>([]);
   const [verify, setVerify] = useState<VerifyReport | null>(null);
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [approvals, setApprovals] = useState<PendingAgentApproval[]>([]);
   const [detail, setDetail] = useState('');
   const runIdRef = useRef<string>('');
   const socketRef = useRef<WebSocket | null>(null);
@@ -68,7 +74,7 @@ export function SuperAgentView(props: SuperAgentViewProps) {
   }, []);
 
   const runVerification = useCallback(async () => {
-    setBusy(true);
+    setVerifying(true);
     try {
       const response = await fetch(`${API_BASE}/api/coordinator/verify`, {
         method: 'POST',
@@ -82,7 +88,7 @@ export function SuperAgentView(props: SuperAgentViewProps) {
     } catch (err) {
       onNotice(err instanceof Error ? err.message : 'Verification failed');
     } finally {
-      setBusy(false);
+      setVerifying(false);
     }
   }, [onNotice]);
 
@@ -93,7 +99,11 @@ export function SuperAgentView(props: SuperAgentViewProps) {
       if (closed) return;
       const socket = new WebSocket(WS_URL);
       socketRef.current = socket;
-      socket.onopen = () => setConnected(true);
+      socket.onopen = () => {
+        socket.send(JSON.stringify({ type: 'subscribe_workspace_run', channel: 'coordinator' }));
+        setConnected(true);
+        void refreshWorkers();
+      };
       socket.onclose = () => {
         setConnected(false);
         if (!closed) retry = setTimeout(connect, 1200);
@@ -101,9 +111,44 @@ export function SuperAgentView(props: SuperAgentViewProps) {
       socket.onmessage = event => {
         let payload: any;
         try { payload = JSON.parse(String(event.data)); } catch { return; }
-        // The coordinator reports under a fixed run id; anything else belongs to
-        // another agent in the workspace.
-        if (payload.runId !== 'super' && !String(payload.type ?? '').startsWith('coordinator_')) return;
+        const matches = (run: RunSnapshot) => run.workspace === workspace && run.coordinator;
+        if (payload.type === 'orchestrator_snapshot' || payload.type === 'orchestrator_run_started') {
+          const run = payload.type === 'orchestrator_snapshot'
+            ? (payload.runs as RunSnapshot[]).find(matches)
+            : matches(payload.run) ? payload.run : undefined;
+          if (run) {
+            runIdRef.current = run.id;
+            setBusy(true);
+            setDetail(run.detail);
+          } else if (payload.type === 'orchestrator_snapshot') {
+            runIdRef.current = '';
+            setBusy(false);
+            setStopping(false);
+          }
+          return;
+        }
+        if (payload.type === 'orchestrator_run_finished' && matches(payload.run)) {
+          runIdRef.current = '';
+          setBusy(false);
+          setStopping(false);
+          setDetail(payload.run.detail);
+          void refreshWorkers();
+          return;
+        }
+        if (payload.type === 'approval_requested') {
+          setApprovals(current => current.some(item => item.resolveId === payload.resolveId) ? current : [...current, payload]);
+          return;
+        }
+        if (payload.type === 'approval_resolved') {
+          setApprovals(current => current.filter(item => item.resolveId !== payload.resolveId));
+          return;
+        }
+        if (payload.type === 'error' && !payload.runId) {
+          setLines(current => [...current, { role: 'system', text: String(payload.message) }]);
+          if (!runIdRef.current) setBusy(false);
+          return;
+        }
+        if (payload.runId !== runIdRef.current && !String(payload.type ?? '').startsWith('coordinator_')) return;
 
         if (payload.type === 'task_state') {
           setDetail(payload.detail || '');
@@ -114,7 +159,9 @@ export function SuperAgentView(props: SuperAgentViewProps) {
         } else if (payload.type === 'coordinator_worker_started') {
           setWorkers(current => [...current.filter(worker => worker.id !== payload.worker.id), payload.worker]);
         } else if (payload.type === 'coordinator_worker_updated') {
-          setWorkers(current => current.map(worker => (worker.id === payload.worker.id ? payload.worker : worker)));
+          setWorkers(current => [...current.filter(worker => worker.id !== payload.worker.id), payload.worker]);
+        } else if (payload.type === 'coordinator_worker_discarded') {
+          void refreshWorkers();
         } else if (payload.type === 'coordinator_verification') {
           setVerify(current => ({
             passed: current ? current.passed && payload.passed : payload.passed,
@@ -123,7 +170,6 @@ export function SuperAgentView(props: SuperAgentViewProps) {
             failures: payload.passed ? (current?.failures ?? []) : [...(current?.failures ?? []), payload.summary],
           }));
         } else if (payload.type === 'session_saved') {
-          setBusy(false);
           setDetail(payload.detail ?? '');
           void refreshWorkers();
         } else if (payload.type === 'error') {
@@ -139,7 +185,7 @@ export function SuperAgentView(props: SuperAgentViewProps) {
       if (retry) clearTimeout(retry);
       try { socketRef.current?.close(); } catch { /* Already closing. */ }
     };
-  }, [refreshWorkers]);
+  }, [refreshWorkers, workspace]);
 
   useEffect(() => {
     const node = scrollRef.current;
@@ -148,32 +194,32 @@ export function SuperAgentView(props: SuperAgentViewProps) {
 
   const start = useCallback(() => {
     const text = goal.trim();
-    if (!text) return;
+    if (!text || busy || verifying) return;
     const socket = socketRef.current;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       setLines(current => [...current, { role: 'system', text: '⚠ Not connected to the backend yet' }]);
       return;
     }
-    runIdRef.current = 'super';
     socket.send(JSON.stringify({ type: 'super_agent_start', goal: text, sessionId, model }));
     setLines(current => [...current, { role: 'user', text }]);
     setGoal('');
     setVerify(null);
     setBusy(true);
     setDetail('Starting the Super Agent');
-  }, [goal, model, sessionId]);
+  }, [busy, goal, model, sessionId, verifying]);
 
   const stop = useCallback(() => {
     const socket = socketRef.current;
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (!runIdRef.current) return;
     socket.send(JSON.stringify({ type: 'abort_task', runId: runIdRef.current }));
-    setBusy(false);
+    setStopping(true);
   }, []);
 
   const running = workers.filter(worker => worker.status === 'running');
 
   return (
-    <div className="fixed inset-0 z-45 flex flex-col bg-[#0b0d12] text-slate-200">
+    <div className="fixed inset-0 z-[60] flex flex-col bg-[#0b0d12] text-slate-200" data-super-agent>
       <header className="flex h-12 shrink-0 items-center gap-2 border-b border-white/[0.08] bg-[#11151d] px-4">
         <Cpu className="h-4 w-4 shrink-0 text-pink-300" />
         <div className="min-w-0 flex-1">
@@ -219,6 +265,11 @@ export function SuperAgentView(props: SuperAgentViewProps) {
             ))}
           </div>
 
+          {approvals[0] && <AgentApproval approval={approvals[0]} onDecision={approved => {
+            if (socketRef.current?.readyState !== WebSocket.OPEN) return;
+            socketRef.current.send(JSON.stringify({ type: 'approval_response', resolveId: approvals[0].resolveId, approved }));
+            setApprovals(current => current.slice(1));
+          }} />}
           <div className="flex shrink-0 items-center gap-2 border-t border-white/[0.07] px-4 py-3">
             <input
               value={goal}
@@ -228,8 +279,8 @@ export function SuperAgentView(props: SuperAgentViewProps) {
               className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/30 px-3 py-2 text-xs text-slate-200 outline-none placeholder:text-slate-600 focus:border-pink-300/40"
             />
             {busy
-              ? <button type="button" onClick={stop} className="flex shrink-0 items-center gap-1 rounded-lg bg-rose-300/15 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/25"><Square className="h-3 w-3 fill-current" /> Stop</button>
-              : <button type="button" onClick={start} disabled={!goal.trim()} className="flex shrink-0 items-center gap-1 rounded-lg bg-pink-300/80 px-3 py-2 text-xs font-semibold text-[#171923] disabled:opacity-40"><Send className="h-3 w-3" /> Start</button>}
+              ? <button type="button" onClick={stop} disabled={stopping || !connected} className="flex shrink-0 items-center gap-1 rounded-lg bg-rose-300/15 px-3 py-2 text-xs text-rose-200 hover:bg-rose-300/25 disabled:opacity-50"><Square className="h-3 w-3 fill-current" /> {stopping ? 'Stopping…' : 'Stop'}</button>
+              : <button type="button" onClick={start} disabled={!goal.trim() || !connected || verifying} className="studio-button studio-button-primary"><Send className="h-3 w-3" /> Start</button>}
           </div>
         </div>
 
@@ -267,10 +318,10 @@ export function SuperAgentView(props: SuperAgentViewProps) {
               <button
                 type="button"
                 onClick={() => void runVerification()}
-                disabled={busy}
+                disabled={busy || verifying}
                 className="ml-auto rounded-md border border-white/10 px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-white/[0.06] disabled:opacity-40"
               >
-                {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Run'}
+                {verifying ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Run'}
               </button>
             </div>
             {!verify && <p className="text-[10px] text-slate-600">No checks run yet.</p>}

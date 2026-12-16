@@ -77,7 +77,7 @@ export function AgentLauncher(props: AgentLauncherProps) {
   return (
     <div className="flex min-h-0 flex-1 items-start justify-center overflow-y-auto px-6 py-8" data-agent-launcher>
       <div className="w-full max-w-3xl">
-        <div className="flex items-start gap-3">
+        <div className="flex items-start gap-3" data-studio-art="station">
           <div className="min-w-0 flex-1">
             <h2 className="text-base font-semibold text-slate-100">Start an agent</h2>
             <p className="mt-1 text-[11px] text-slate-500">

@@ -10,9 +10,12 @@ import {
   Search,
   Settings2,
   Terminal as TerminalIcon,
+  Users,
 } from 'lucide-react';
 import { API_BASE, WS_URL } from './WorktreeTile.tsx';
 import type { RunSnapshot, WorktreeRecord, WorktreeRepoInfo } from '../orchestrator-types';
+import { StudioBar } from './workspace/StudioBar';
+import { Splitter } from './workspace/Splitter';
 import { ProjectsRail } from './workspace/ProjectsRail.tsx';
 import { AgentTabBar, type AgentTab } from './workspace/AgentTabBar.tsx';
 import { AgentTerminalPane } from './workspace/AgentTerminalPane.tsx';
@@ -27,9 +30,11 @@ import { onFileDrag, terminalPathText } from '../desktop-window';
 import { WorktreeReviewModal } from './WorktreeReviewModal.tsx';
 import { SuperAgentView } from './workspace/SuperAgentView.tsx';
 import { NewAgentDialog } from './workspace/NewAgentDialog.tsx';
-import { ownerStatus, terminalStore, useTerminalEntries } from '../terminal-store';
+import { AgentsPanel, type AgentRow } from './workspace/AgentsPanel.tsx';
+import { terminalLabel, ownerStatus, terminalStore, useTerminalEntries } from '../terminal-store';
 import { coreApi, coreAvailable, type TerminalAgent, type TerminalRequest } from '../core-api';
-import { fanOutTitles, LAST_AGENT_KEY, orphanedOwners, readSetting, tabOwner, titleFromTask, writeSetting } from '../agent-workspace';
+import { playChime } from '../audio/sound-fx';
+import { fanOutTitles, LAST_AGENT_KEY, orphanedOwners, ownedBy, readSetting, tabOwner, titleFromTask, writeSetting } from '../agent-workspace';
 
 export interface WorkspaceProject {
   path: string;
@@ -57,6 +62,7 @@ interface WorktreeWorkspaceProps {
    * the Alisa tab. It stays mounted while other tabs are shown, so a draft or
    * a running answer is kept.
    */
+  onToggleChats: () => void;
   alisaView: ReactNode;
 }
 
@@ -95,7 +101,16 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
   const [worktrees, setWorktrees] = useState<WorktreeRecord[]>([]);
   const [runs, setRuns] = useState<RunSnapshot[]>([]);
   const [capacity, setCapacity] = useState(1);
-  const [activeTabId, setActiveTabId] = useState('main');
+  const [railOpen, setRailOpen] = useState(true);
+  const [history, setHistory] = useState({ ids: ['main'], index: 0 });
+  const activeTabId = history.ids[history.index];
+  const setActiveTabId = useCallback((id: string) => {
+    setHistory(old => {
+      if (old.ids[old.index] === id) return old;
+      const ids = [...old.ids.slice(0, old.index + 1), id].slice(-100);
+      return { ids, index: ids.length - 1 };
+    });
+  }, []);
   const [paneMode, setPaneMode] = useState<'terminal' | 'chat'>('terminal');
   const [explorerOpen, setExplorerOpen] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -108,6 +123,9 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
   const [newAgentOpen, setNewAgentOpen] = useState(false);
   const [agents, setAgents] = useState<TerminalAgent[] | null>(null);
   const [superAgentOpen, setSuperAgentOpen] = useState(false);
+  const [agentsOpen, setAgentsOpen] = useState(false);
+  const [terminalFocus, setTerminalFocus] = useState<{ tabId: string; id: string } | null>(null);
+  const clearTerminalFocus = useCallback(() => setTerminalFocus(null), []);
   /** A file shown over the terminals of the tab it was opened from. */
   const [openFile, setOpenFile] = useState<{ tabId: string; path: string; line?: number; status?: string } | null>(null);
   /** Bumped after a save or a commit so the explorer reloads. */
@@ -131,6 +149,8 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
 
   const sessionIdRef = useRef('');
   const socketRef = useRef<WebSocket | null>(null);
+  const selectedWorkspace = useRef(workspaceDir);
+  const runSnapshotReceived = useRef(false);
 
   const loadProjects = useCallback(async () => {
     const config = await getJson<any>('/api/config');
@@ -157,7 +177,7 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
       reason: payload.reason,
     });
     setWorktrees(payload.worktrees ?? []);
-    setRuns(payload.runs ?? []);
+    if (!runSnapshotReceived.current) setRuns(payload.runs ?? []);
     setCapacity(payload.capacity ?? 1);
     setSynced(true);
     setError('');
@@ -193,11 +213,28 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
         socket.send(JSON.stringify({ type: 'orchestrator_request' }));
         void reload();
       };
-      socket.onclose = () => { if (!closed) retry = setTimeout(connect, 1200); };
+      socket.onclose = () => {
+        runSnapshotReceived.current = false;
+        if (!closed) retry = setTimeout(connect, 1200);
+      };
       socket.onmessage = event => {
         try {
           const payload = JSON.parse(String(event.data));
-          if (payload.type === 'orchestrator_snapshot' || payload.type === 'orchestrator_run_started' || payload.type === 'orchestrator_run_updated' || payload.type === 'orchestrator_run_finished') {
+          if (payload.type === 'orchestrator_snapshot') {
+            runSnapshotReceived.current = true;
+            setRuns(payload.runs);
+          } else if (payload.type === 'orchestrator_run_started' || payload.type === 'orchestrator_run_updated') {
+            setRuns(current => [payload.run, ...current.filter(run => run.id !== payload.run.id)]);
+            if (payload.type === 'orchestrator_run_started' && payload.run.workspace === selectedWorkspace.current) {
+              void playChime('start');
+              if (payload.run.worktreeId) void loadWorktrees().catch(() => undefined);
+            }
+          } else if (payload.type === 'orchestrator_run_finished') {
+            setRuns(current => current.filter(run => run.id !== payload.run.id));
+            if (payload.run.workspace === selectedWorkspace.current) {
+              if (payload.run.status === 'done') void playChime('success');
+              if (payload.run.status === 'error') void playChime('error');
+            }
             void loadWorktrees().catch(() => undefined);
           }
         } catch { /* Ignore malformed frames. */ }
@@ -213,6 +250,9 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
   }, [loadWorktrees, reload]);
 
   const project = projects.find(item => item.active)?.path || repo?.repoRoot || workspaceDir;
+  useEffect(() => { selectedWorkspace.current = project; }, [project]);
+  const projectRuns = useMemo(() => runs.filter(run => run.workspace === project), [runs, project]);
+  const refreshWorktrees = useCallback(() => { void loadWorktrees().catch(() => undefined); }, [loadWorktrees]);
 
   const tabs = useMemo<AgentTab[]>(() => {
     const alisa: AgentTab = { id: ALISA_TAB, kind: 'alisa', title: 'Alisa', record: undefined, run: undefined };
@@ -222,10 +262,10 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
       kind: 'worktree',
       title: record.title,
       record,
-      run: runs.find(run => run.worktreeId === record.id),
+      run: projectRuns.find(run => run.worktreeId === record.id),
     }));
     return [alisa, main, ...rest];
-  }, [worktrees, runs]);
+  }, [worktrees, projectRuns]);
 
   const activeTab = useMemo(() => tabs.find(tab => tab.id === activeTabId) ?? tabs[1], [tabs, activeTabId]);
   const activeWorktree = activeTab?.record;
@@ -257,6 +297,38 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
   // switches; each tab shows whether its agents work, idle or need the user.
   const terminalEntries = useTerminalEntries();
   const terminalStatus = useMemo(() => Object.fromEntries(checkoutTabs.map(tab => [tab.id, ownerStatus(terminalEntries, tabOwner(tab.id, project))])), [checkoutTabs, terminalEntries, project]);
+  const agentRows: AgentRow[] = projectRuns.map(run => ({
+    id: run.id,
+    name: run.coordinator ? 'Super Agent' : run.engine === 'cli' ? 'CLI agent' : 'Alisa',
+    location: run.label,
+    status: run.detail === 'Stopped by user' || run.detail === 'Coordinator stopped' ? 'stopping' : run.status,
+    detail: run.detail,
+    onOpen: () => {
+      if (run.coordinator) setSuperAgentOpen(true);
+      else { setActiveTabId(run.worktreeId ?? 'main'); setPaneMode('chat'); }
+    },
+    onInterrupt: run.detail === 'Stopped by user' || run.detail === 'Coordinator stopped' ? undefined : () => {
+      const socket = socketRef.current;
+      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'abort_task', runId: run.id }));
+      else onNotice('Agent controls are reconnecting');
+    },
+  }));
+  for (const entry of terminalEntries) {
+    if (entry.ended || !entry.info.agent) continue;
+    const tab = checkoutTabs.find(item => ownedBy(entry.info.owner, tabOwner(item.id, project)));
+    if (!tab) continue;
+    agentRows.push({
+      id: entry.id,
+      name: terminalLabel(entry, terminalEntries),
+      location: tab.title,
+      status: entry.status === 'attention' ? 'needs input' : entry.status ?? 'idle',
+      onOpen: () => { setActiveTabId(tab.id); setPaneMode('terminal'); setTerminalFocus({ tabId: tab.id, id: entry.id }); },
+      onInterrupt: () => terminalStore.input(entry.id, '\x03'),
+      interruptLabel: 'Interrupt',
+    });
+  }
+  const priority: Record<string, number> = { 'needs input': 0, stopping: 1, running: 2, working: 2, queued: 3, idle: 4 };
+  agentRows.sort((left, right) => (priority[left.status] ?? 5) - (priority[right.status] ?? 5));
   // Notices for agents that need you are raised by AppV2, from any view.
   useEffect(() => {
     if (!coreAvailable()) return;
@@ -278,10 +350,10 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
   // A worktree that is gone (merged or removed), or a project you left, takes
   // its terminals with it.
   useEffect(() => {
-    if (loading || !synced || !project) return;
+    if (loading || creating || !synced || !project) return;
     const orphaned = orphanedOwners(terminalEntries.map(entry => entry.info.owner), checkoutTabs.map(tab => tabOwner(tab.id, project)));
     for (const owner of orphaned) void terminalStore.closeOwner(owner);
-  }, [loading, synced, project, checkoutTabs, terminalEntries]);
+  }, [loading, creating, synced, project, checkoutTabs, terminalEntries]);
 
   // Opening another project asks first when agents are running (AppV2's
   // chooseWorkspace does, for every way of switching).
@@ -434,9 +506,11 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
       case 'prev-tab': if (tabs.length) setActiveTabId(tabs[(tabIndex - 1 + tabs.length) % tabs.length].id); break;
       case 'tab': if (tabs[action.index]) setActiveTabId(tabs[action.index].id); break;
       case 'launcher': {
+        setAgentsOpen(false);
         const target = onAlisa ? 'main' : activeTab?.id ?? 'main';
         setActiveTabId(target);
         setPaneMode('terminal');
+        setOpenFile(current => current?.tabId === target ? null : current);
         setLauncherRequest(previous => ({ tabId: target, n: (previous?.n ?? 0) + 1 }));
         break;
       }
@@ -511,22 +585,42 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
       action('close-tab', 'Close this worktree', () => { setCloseError(''); setClosingId(activeWorktree.id); }, activeWorktree.branch);
     }
     action('search-files', 'Search in files', () => runShortcut({ type: 'search-files' }));
-    action('explorer', explorerOpen ? 'Hide the file explorer' : 'Show the file explorer', () => setExplorerOpen(value => !value));
+    action('explorer', explorerOpen ? 'Hide the file explorer' : 'Show the file explorer', () => runShortcut({ type: 'explorer' }));
     items.push({ id: 'action:super', group: 'Actions', label: 'Super Agent: plan, delegate, check, merge', run: () => setSuperAgentOpen(true) });
     items.push({ id: 'action:settings', group: 'Actions', label: 'Settings', run: onOpenSettings });
     action('help', 'Keyboard shortcuts', () => setHelpOpen(true));
     return items;
   }, [tabs, projects, openProject, openNewAgent, activeWorktree, explorerOpen, runShortcut, onOpenSettings]);
 
+  function navigate(step: number) {
+    let index = history.index + step;
+    while (index >= 0 && index < history.ids.length) {
+      if (tabs.some(tab => tab.id === history.ids[index])) return () => setHistory({ ...history, index });
+      index += step;
+    }
+  }
+  const launcher = () => runShortcut({ type: 'launcher' });
   return (
+    <>
+    <StudioBar toggle={onAlisa ? props.onToggleChats : () => setRailOpen(open => !open)}
+      back={navigate(-1)} forward={navigate(1)}
+      menus={{
+        File: { 'Open project…': () => openProject(), 'New terminal or agent': launcher,
+          ...(openNewAgent ? { 'New worktree…': openNewAgent } : {}), Settings: onOpenSettings },
+        Edit: { Undo: () => document.execCommand('undo'), Redo: () => document.execCommand('redo'),
+          Copy: () => document.execCommand('copy'), 'Select all': () => document.execCommand('selectAll') },
+        View: { 'Command palette': () => setPaletteOpen(true), Agents: () => setAgentsOpen(open => !open),
+          'Search files': () => runShortcut({ type: 'search-files' }), 'Super Agent': () => setSuperAgentOpen(true) },
+        Help: { 'Keyboard shortcuts': () => setHelpOpen(true) },
+      }} />
     <div className="flex min-h-0 flex-1 bg-[#0b0d12] text-slate-200" data-agent-workspace>
       {/* The Alisa tab has its own chats sidebar and project picker, so it gets the full width. */}
-      <div className={onAlisa ? 'hidden' : 'flex shrink-0'} data-projects-rail>
+      <div className={onAlisa || !railOpen ? 'hidden' : 'flex shrink-0'} data-projects-rail>
         <ProjectsRail
           projects={projects}
           repo={repo}
           worktrees={worktrees}
-          runs={runs}
+          runs={projectRuns}
           activeTabId={activeTabId}
           loading={loading}
           onSelect={setActiveTabId}
@@ -535,19 +629,27 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
           onOpenSettings={onOpenSettings}
           onNewAgent={openNewAgent}
         />
+        <Splitter name="Projects" initial={264} />
       </div>
 
       <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex h-10 shrink-0 items-stretch border-b border-white/[0.08] bg-[#0f131b]">
         <AgentTabBar
           tabs={tabs}
           activeTabId={activeTab?.id ?? activeTabId}
           onSelect={setActiveTabId}
-          onNew={openNewAgent}
-          newUnavailable={newUnavailable}
+          onNew={openNewAgent ?? launcher}
+          newUnavailable={openNewAgent ? undefined : "New terminal or agent"}
           creating={creating}
           terminalStatus={terminalStatus}
           onClose={tabId => { setCloseError(''); setClosingId(tabId); }}
         />
+          <button type="button" className="ml-auto flex shrink-0 items-center gap-1.5 border-l border-white/[0.08] px-3 text-[11px] text-slate-300 hover:bg-white/[0.06]" aria-expanded={agentsOpen} onClick={() => setAgentsOpen(open => !open)}>
+            <Users size={15} /> Agents {agentRows.length > 0 && <span className="studio-count">{agentRows.length}</span>}
+          </button>
+        </div>
+        <div className="relative flex min-h-0 flex-1">
+        <div className="flex min-w-0 flex-1 flex-col">
 
         {/* Alisa's chat stays mounted on the other tabs, so a draft or a running answer survives. */}
         <div className={onAlisa ? 'flex min-h-0 flex-1 flex-col' : 'hidden'} data-alisa-tab>
@@ -621,7 +723,7 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
                 <Bot className="h-3 w-3" /> Alisa agent
               </button>
             </div>
-            <button type="button" onClick={() => setExplorerOpen(value => !value)} className={'rounded-lg border p-1.5 transition ' + (explorerOpen ? 'border-white/15 bg-white/[0.08] text-white' : 'border-white/10 text-slate-500')} title="Toggle file explorer">
+            <button type="button" onClick={() => setExplorerOpen(value => !value)} aria-pressed={explorerOpen} className={'rounded-lg border p-1.5 transition ' + (explorerOpen ? 'border-white/15 bg-white/[0.08] text-white' : 'border-white/10 text-slate-500')} title="Toggle file explorer">
               <Search className="h-3.5 w-3.5" />
             </button>
             <button type="button" onClick={onOpenSettings} className="rounded-lg p-1.5 text-slate-500 hover:bg-white/[0.06] hover:text-slate-200" title="Settings">
@@ -671,24 +773,46 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
                 onOpenAlisa={() => setActiveTabId(ALISA_TAB)}
                 launcherRequest={launcherRequest?.tabId === activeTab.id ? launcherRequest.n : undefined}
                 onLauncherRequestDone={clearLauncherRequest}
+                focusRequest={terminalFocus?.tabId === activeTab.id ? terminalFocus.id : undefined}
+                onFocusRequestDone={clearTerminalFocus}
               />
             )}
             {!loading && activeTab && paneMode === 'chat' && (
               <AgentChatPane
-                key={activeTab.id}
+                model={model}
+                onCommand={id => {
+                  switch (id) {
+                    case 'tasks':
+                    case 'agents': setAgentsOpen(true); break;
+                    case 'super': setSuperAgentOpen(true); break;
+                    case 'launch': launcher(); break;
+                    case 'memory': openFileAt({ tabId: activeTab.id, path: 'AGENTS.md' }); break;
+                    case 'files': setExplorerOpen(true); break;
+                    case 'search': runShortcut({ type: 'search-files' }); break;
+                    case 'settings': onOpenSettings(); break;
+                    case 'terminal': setPaneMode('terminal'); break;
+                    case 'diff':
+                      if (activeWorktree) setReviewingId(activeWorktree.id);
+                      else { setExplorerOpen(true); onNotice('Select a changed file in Explorer to review it.'); }
+                      break;
+                  }
+                }}
+                key={`${project}|${activeTab.id}`}
+                workspace={project}
                 worktreeId={activeTab.kind === 'worktree' ? activeTab.id : undefined}
                 title={activeTab.title}
                 record={activeTab.record}
-                run={activeTab.run}
+                run={activeTab.run ?? (activeTab.kind === 'main' ? projectRuns.find(run => !run.worktreeId && !run.coordinator) : undefined)}
                 yoloMode={yoloMode}
                 yoloSaving={yoloSaving}
                 onToggleYolo={onToggleYolo}
                 onNotice={onNotice}
-                onChanged={() => void loadWorktrees().catch(() => undefined)}
+                onChanged={refreshWorktrees}
               />
             )}
           </section>
 
+          {explorerOpen && <Splitter name="Explorer" initial={300} right />}
           {explorerOpen && (
             <WorktreeExplorer
               key={activeTab?.id}
@@ -714,13 +838,16 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
             ? <button type="button" onClick={() => setReviewingId(activeWorktree.id)} className="hover:text-slate-200" title="Open the changes">{activeWorktree.status.dirtyCount} changed</button>
             : <span>main checkout</span>}
           {activeWorktree && <span>+{activeWorktree.status.ahead} / −{activeWorktree.status.behind}</span>}
-          <span className="hidden sm:inline">{runs.length}/{capacity} Alisa agents</span>
+          <span className="hidden sm:inline">{projectRuns.length}/{capacity} backend slots</span>
           <span className="ml-auto flex items-center gap-1">
             <RefreshCcw className="h-3 w-3" />
             {repo?.repoRoot ? 'git worktree' : 'not a repository'}
           </span>
         </footer>
         </>}
+        </div>
+        {agentsOpen && <AgentsPanel onLaunch={launcher} rows={agentRows} onClose={() => setAgentsOpen(false)} onCoordinator={() => setSuperAgentOpen(true)} />}
+        </div>
       </div>
 
       {newAgentOpen && (
@@ -759,7 +886,7 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
           key={closing.id}
           record={closing}
           terminalAgents={liveAgentsIn(closing.id).map(agent => agent.label)}
-          alisaRunning={runs.some(run => run.worktreeId === closing.id && (run.status === 'running' || run.status === 'queued'))}
+          alisaRunning={projectRuns.some(run => run.worktreeId === closing.id)}
           busy={closeBusy}
           error={closeError}
           onConfirm={deleteBranch => void closeWorktree(closing, deleteBranch)}
@@ -773,6 +900,8 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
 
       {superAgentOpen && (
         <SuperAgentView
+          key={project}
+          workspace={project}
           sessionId={sessionId}
           model={model}
           yoloMode={yoloMode}
@@ -781,5 +910,6 @@ export function WorktreeWorkspace(props: WorktreeWorkspaceProps) {
         />
       )}
     </div>
+    </>
   );
 }

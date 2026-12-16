@@ -21,6 +21,7 @@ export interface CoordinatorBridgeOptions {
   /** Preferred over `workspace` so a project switch mid-run is picked up. */
   resolveWorkspace?: () => string;
   worktrees: WorktreeRegistry;
+  availableSlots?: () => number;
   /** Runs one agent in a worktree and resolves when it finishes. */
   startWorker: (request: DelegateRequest & { worktreeId: string }) => { runId: string; finished: Promise<void> };
   /** Current snapshot of a run, used to report worker state. */
@@ -83,6 +84,9 @@ export class CoordinatorService implements CoordinatorBridge {
     if (!request.prompt?.trim()) throw new Error('A subtask needs instructions');
     if (request.engine === 'cli' && !request.cliAgentId) {
       throw new Error('engine "cli" needs a cliAgentId; use engine "alisa" if no external CLI is available');
+    }
+    if (this.options.availableSlots?.() === 0) {
+      throw new Error('All agent slots are busy. Wait for a worker to finish.');
     }
 
     let worktree: WorktreeRecord;
@@ -163,7 +167,9 @@ export class CoordinatorService implements CoordinatorBridge {
   }
 
   async mergeWorker(request: MergeRequest): Promise<MergeReport> {
-    const { meta } = await this.options.worktrees.resolvePath(this.currentWorkspace, request.id);
+    const worker = this.getWorker(request.id);
+    if (!worker || worker.status !== 'done') throw new Error('Only a completed worker can be merged');
+    const { meta } = await this.options.worktrees.resolvePath(this.currentWorkspace, worker.worktreeId);
 
     if (request.commitMessage) {
       // Only stage what actually exists; committing nothing is not an error the
@@ -184,9 +190,12 @@ export class CoordinatorService implements CoordinatorBridge {
   }
 
   async removeWorker(id: string, deleteBranch: boolean): Promise<void> {
-    const worker = this.workers.get(id);
-    await this.options.worktrees.remove({ workspace: this.currentWorkspace, id, deleteBranch });
-    if (worker) this.workers.delete(id);
+    const worker = this.getWorker(id);
+    if (!worker || worker.status === 'running') throw new Error('Stop the worker before removing its worktree');
+    await this.options.worktrees.remove({ workspace: this.currentWorkspace, id: worker.worktreeId, deleteBranch });
+    for (const [workerId, entry] of this.workers) {
+      if (entry.worktreeId === worker.worktreeId) this.workers.delete(workerId);
+    }
     this.options.onEvent?.({ type: 'coordinator_worker_discarded', workerId: id });
   }
 
@@ -196,7 +205,7 @@ export class CoordinatorService implements CoordinatorBridge {
    * Defaults to the main workspace so a coordinator verifies the merged result,
    * and accepts a worktree id to check one worker before merging it.
    */
-  async verify(request: VerifyRequest): Promise<VerifyReport> {
+  async verify(request: VerifyRequest, signal?: AbortSignal): Promise<VerifyReport> {
     const cwd = request.worktreeId
       ? (await this.options.worktrees.resolvePath(this.currentWorkspace, request.worktreeId)).meta.path
       : this.currentWorkspace;
@@ -207,7 +216,9 @@ export class CoordinatorService implements CoordinatorBridge {
     const failures: string[] = [];
 
     for (const command of commands) {
-      const result = await runVerification(command.kind, { cwd, timeoutMs: request.timeoutMs }, command);
+      signal?.throwIfAborted();
+      const result = await runVerification(command.kind, { cwd, timeoutMs: request.timeoutMs, signal }, command);
+      signal?.throwIfAborted();
       const summary = summarizeVerification(result);
       checks.push({ kind: command.kind, passed: result.passed, summary });
       if (!result.passed) {

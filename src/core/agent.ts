@@ -528,6 +528,10 @@ export class Agent {
       modeText,
       safetyText,
       goalText,
+      this.goal?.steps?.map(step => '- [' + step.status + '] ' + step.title).join('\n') ?? '',
+      this.goal?.status === 'active'
+        ? 'Track milestones with update_goal and verify the result before marking this goal completed.'
+        : this.goal ? 'This goal is not active. Do not resume it unless explicitly requested.' : '',
       instructionText ? `\n## Project Instructions\n${instructionText}` : '',
     ].filter(Boolean).join('\n');
   }
