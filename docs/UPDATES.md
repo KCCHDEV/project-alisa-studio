@@ -1,5 +1,7 @@
 # Signed desktop updates
 
+**2.2.3 availability** — The published feed includes Windows x64 only. Install the Intel Mac DMG manually. A Mac update requires an app archive signed with the existing updater key.
+
 The first installation of 2.2.3 adds the updater. Older clients need that installer once. Use **Help → Check for updates** or the download icon by Quota. Production clients also check at launch and every six hours. A download stays in memory until the app quits. The installer runs only after the user chooses **Install & restart**.
 
 ## Build from GitHub

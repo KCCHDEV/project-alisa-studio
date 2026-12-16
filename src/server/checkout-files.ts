@@ -52,7 +52,7 @@ function displayPath(root: string, full: string): string {
 }
 
 function resolveFile(root: string, requested: string): string {
-  const rel = requested.trim();
+  const rel = requested.trim().replaceAll('\\', '/');
   if (!rel) throw new Error('A file path is required');
   const full = resolveWorkspacePath(root, rel);
   if (!fs.existsSync(full)) throw new Error('File not found');

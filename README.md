@@ -8,6 +8,8 @@
 
 # ✦ Project Alisa Studio
 
+[Download 2.2.3](https://github.com/KCCHDEV/project-alisa-studio/releases/tag/v2.2.3) · [Changelog](CHANGELOG.md)
+
 ### Cute desktop AI coding workspace for real projects, local tools, and OmniRoute
 
 **Codex-style workflow · Streaming Agent · Local Files & Terminal · OpenAI-compatible Gateway**
@@ -361,45 +363,16 @@ OMNIROUTE_BASE_URL=http://127.0.0.1:10009/v1
 
 Output อยู่ใน `src-tauri/target/release/bundle/`
 
-### Native release matrix
+### Release 2.2.3
 
-ทุก tag รูปแบบ `v*` จะ build และ publish installer แยกตาม OS ใน GitHub Release เดียวกัน:
+ดาวน์โหลด [Windows x64 และ macOS Intel](https://github.com/KCCHDEV/project-alisa-studio/releases/tag/v2.2.3) พร้อม SHA256SUMS.txt รุ่นที่ยังไม่มีตัวอัปเดตต้องติดตั้ง 2.2.3 เองหนึ่งครั้ง
 
-| OS | CI runner | ไฟล์ที่ได้ | ใช้ติดตั้งแบบไหน |
-| --- | --- | --- | --- |
-| Linux x64 | `ubuntu-latest` | `.deb`, `.AppImage` | `.deb` สำหรับ Debian/Ubuntu หรือ `.AppImage` แบบ portable; CI ใช้ `NO_STRIP=true` |
-| Windows x64 | `windows-latest` | `.exe` (NSIS), `.msi` | `.exe` ติดตั้งง่าย หรือ `.msi` สำหรับ managed deployment |
-| macOS | `macos-latest` | `.dmg` | เปิด disk image แล้วลากแอปเข้า Applications |
+- **Windows x64** ใช้ไฟล์ EXE และตรวจอัปเดตได้จาก Help → Check for updates
+- **macOS Intel** เปิด DMG แล้วลากแอปเข้า Applications รุ่นนี้ยังไม่มีลายเซ็น Apple หรือ notarization และต้องอัปเดตด้วยตนเอง
 
-Windows และ macOS เป็น unsigned build จนกว่าจะตั้งค่า code-signing certificate และ Apple signing/notarization credentials. รายละเอียดขั้นตอน, architecture, dependency ของ Linux และวิธีแก้ Gatekeeper/SmartScreen อยู่ที่ [docs/RELEASE.md](docs/RELEASE.md)
+### CI / Release
 
-ขอบเขตของ release ปัจจุบันคือ desktop OS หลัก 3 กลุ่ม: Linux x64, Windows x64 และ macOS ตาม architecture ของ runner; ไม่รวม Android, iOS หรือ web/standalone browser
-
-Automatic in-app updates are not configured in this build; use the published release artifacts manually.
-
-Release ล่าสุดอยู่ที่ [GitHub Releases](https://github.com/KCCHDEV/project-alisa-studio/releases). `v2.0.0` เป็น release ก่อน cross-platform matrix; tag ถัดไปจะใช้ workflow ใหม่นี้เพื่อแนบ Linux, Windows และ macOS ใน release เดียวกัน.
-
----
-
-## ✅ CI / Release
-
-```text
-Pull Request
-   └─ Verify build
-
-Push main
-   ├─ Verify build
-   ├─ Package Linux (`.deb` + `.AppImage`)
-   ├─ Package Windows (`.exe` + `.msi`)
-   └─ Package macOS (`.dmg`)
-
-Tag v*
-   ├─ Verify build
-   ├─ Build all three platform packages
-   └─ Publish one GitHub Release with every installer
-```
-
-CI ใช้ permission แบบ read-only เป็นค่าเริ่มต้น, package job แยก runner ต่อ OS, และให้ `contents: write` เฉพาะ release job. ถ้า runner ใด build ไม่ผ่าน release จะไม่ถูก publish แบบขาด installer เพื่อไม่ให้ผู้ใช้คิดว่ารองรับทุก OS ทั้งที่ artifact ไม่ครบ
+Pull requests run verification. The main branch and manual builds can package Windows, Linux and both Mac architectures. Automated tag releases require signed packages for every target. See the [release guide](docs/RELEASE.md), [update signing guide](docs/UPDATES.md) and [changelog](CHANGELOG.md).
 
 ---
 

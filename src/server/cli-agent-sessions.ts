@@ -109,6 +109,8 @@ export class CliAgentRunner {
       cwd: options.cwd,
       env: applyEnvPatch({ ...process.env, ...agent.env }, options.envPatch),
       stdio: ['pipe', 'pipe', 'pipe'],
+      // Give each POSIX launcher its own process group so cancellation also stops its children.
+      detached: process.platform !== 'win32',
       windowsHide: true,
       // Required for the hand-quoted cmd.exe line; without it the runtime
       // re-escapes the quotes and cmd cannot resolve the shim.
@@ -174,7 +176,7 @@ export class CliAgentRunner {
     let count = 0;
     for (const child of this.processes.values()) {
       try {
-        child.kill('SIGTERM');
+        signalAgent(child, 'SIGTERM');
         count += 1;
       } catch {
         // Already gone.
@@ -185,12 +187,20 @@ export class CliAgentRunner {
   }
 }
 
+function signalAgent(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals) {
+  if (process.platform !== 'win32' && child.pid) {
+    process.kill(-child.pid, signal);
+  } else {
+    child.kill(signal);
+  }
+}
+
 function terminate(record: ActiveProcess, reason: string) {
   try { record.child.stdin.end(); } catch { /* Already closing. */ }
-  try { record.child.kill('SIGTERM'); } catch { /* Already gone. */ }
+  try { signalAgent(record.child, 'SIGTERM'); } catch { /* Already gone. */ }
   if (record.killTimer) clearTimeout(record.killTimer);
   record.killTimer = setTimeout(() => {
-    try { record.child.kill('SIGKILL'); } catch { /* Already gone. */ }
+    try { signalAgent(record.child, 'SIGKILL'); } catch { /* Already gone. */ }
   }, GRACEFUL_KILL_MS);
   record.killTimer.unref?.();
   void reason;

@@ -1,6 +1,6 @@
 import { test, expect } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, symlinkSync } from 'node:fs';
+import { realpathSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import {
@@ -56,7 +56,7 @@ function makeRepo(parent: string): string {
  * metadata does not keep pointing at deleted directories.
  */
 function withRepo<T>(fn: (repo: string, runtime: string) => Promise<T> | T): Promise<T> {
-  const sandbox = mkdtempSync(join(tmpdir(), 'alisa-wt-'));
+  const sandbox = mkdtempSync(join(realpathSync(tmpdir()), 'alisa-wt-'));
   const repo = makeRepo(sandbox);
   const runtime = join(sandbox, 'runtime');
   mkdirSync(runtime, { recursive: true });
@@ -140,7 +140,7 @@ test('branch names follow git ref rules and reject injection-prone values', () =
 });
 
 test('resolveInsideRoot blocks traversal and symlink escapes but allows new paths', () => {
-  const root = mkdtempSync(join(tmpdir(), 'alisa-wt-root-'));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'alisa-wt-root-'));
   try {
     expect(resolveInsideRoot(root, 'child/leaf')).toBe(resolve(root, 'child/leaf'));
     expect(resolveInsideRoot(root, resolve(root, 'explicit'))).toBe(resolve(root, 'explicit'));
@@ -165,7 +165,7 @@ test('worktree root must live outside the repository', () => {
 
 test('registry reports when a workspace is not a git repository', async () => {
   await withRepo(async (_repo, runtime) => {
-    const plain = mkdtempSync(join(tmpdir(), 'alisa-wt-plain-'));
+    const plain = mkdtempSync(join(realpathSync(tmpdir()), 'alisa-wt-plain-'));
     try {
       const registry = new WorktreeRegistry({ runtimeDir: runtime });
       const info = await registry.repoInfo(plain);
