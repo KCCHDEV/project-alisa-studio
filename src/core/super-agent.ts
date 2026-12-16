@@ -14,6 +14,8 @@ export interface SuperAgentOptions {
   maxParallel: number;
   cliAgents: Array<{ id: string; label: string }>;
   autoApprove: boolean;
+  signal?: AbortSignal;
+  stopWorker?: (id: string) => void;
   llmConfig: ConstructorParameters<typeof LLMClient>[0];
   contextWindow?: number;
   maxIterations?: number;
@@ -22,6 +24,8 @@ export interface SuperAgentOptions {
   onEvent: (event: AgentEvent) => void;
   onGoalUpdate?: (goal: Goal | undefined) => void;
   requestApproval?: AgentOptions['requestApproval'];
+  pluginSkills?: AgentOptions['pluginSkills'];
+  alwaysOnRules?: AgentOptions['alwaysOnRules'];
 }
 
 export interface SuperAgentResult {
@@ -54,14 +58,23 @@ export function createCoordinatorToolRegistry(): ToolRegistry {
  * tools even if it guesses a tool name.
  */
 export async function runSuperAgent(options: SuperAgentOptions): Promise<SuperAgentResult> {
+  options.signal?.throwIfAborted();
   const startedWorkers = new Set<string>();
   const bridge: CoordinatorBridge = {
-    ...options.coordinator,
-    listWorkers: () => {
-      const workers = options.coordinator.listWorkers();
-      for (const worker of workers) startedWorkers.add(worker.id);
-      return workers;
+    delegate: async request => {
+      options.signal?.throwIfAborted();
+      const worker = await options.coordinator.delegate(request);
+      startedWorkers.add(worker.id);
+      if (options.signal?.aborted) options.stopWorker?.(worker.id);
+      return worker;
     },
+    listWorkers: () => options.coordinator.listWorkers(),
+    getWorker: id => options.coordinator.getWorker(id),
+    collectWorker: id => options.coordinator.collectWorker(id),
+    mergeWorker: request => options.coordinator.mergeWorker(request),
+    removeWorker: (id, deleteBranch) => options.coordinator.removeWorker(id, deleteBranch),
+    verify: request => options.coordinator.verify(request, options.signal),
+    stopAll: () => options.coordinator.stopAll(),
   };
 
   const agent = new Agent({
@@ -78,6 +91,8 @@ export async function runSuperAgent(options: SuperAgentOptions): Promise<SuperAg
     toolRegistry: createCoordinatorToolRegistry(),
     coordinator: bridge,
     requestApproval: options.requestApproval,
+    pluginSkills: options.pluginSkills,
+    alwaysOnRules: options.alwaysOnRules,
     onEvent: options.onEvent,
     onGoalUpdate: options.onGoalUpdate,
   });
@@ -89,17 +104,28 @@ export async function runSuperAgent(options: SuperAgentOptions): Promise<SuperAg
     autoApprove: options.autoApprove,
   });
 
+  const goalTurn = buildGoalTurn(options.goal);
   const seeded: Message[] = [
     { id: `sys_${Date.now()}`, role: 'system', content: systemPrompt, timestamp: Date.now() },
     {
       id: `user_${Date.now()}`,
       role: 'user',
-      content: buildGoalTurn(options.goal),
+      content: goalTurn,
       timestamp: Date.now(),
     },
   ];
 
-  const messages = await agent.runTask(options.goal, seeded, []);
+  const stop = () => {
+    agent.abort();
+    for (const id of startedWorkers) options.stopWorker?.(id);
+  };
+  options.signal?.addEventListener('abort', stop, { once: true });
+  let messages: Message[];
+  try {
+    messages = await agent.runTask(goalTurn, seeded, []);
+  } finally {
+    options.signal?.removeEventListener('abort', stop);
+  }
   const status = agent.getStatus();
   const lastAssistant = [...messages].reverse().find(message => message.role === 'assistant' && message.content.trim());
 

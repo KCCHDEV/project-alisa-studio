@@ -13,7 +13,11 @@ const builtins: Record<string, string> = {
 };
 
 export interface SkillEntry { name: string; description: string; category: string; source: string; path: string; content: string }
-export function discoverSkills(workspace: string): SkillEntry[] {
+
+/** A skill folder from a plugin the project enabled in Alisa's plugin store. */
+export interface PluginSkill { plugin: string; dir: string }
+
+export function discoverSkills(workspace: string, pluginSkills: PluginSkill[] = []): SkillEntry[] {
   const entries = new Map<string, SkillEntry>(Object.entries(builtins).map(([name, content]) => [name, { name, description: content, category: 'built-in', source: 'built-in', path: '', content }]));
   const scan = (root: string, source: string, prefix = '') => {
     if (!fs.existsSync(root)) return;
@@ -40,6 +44,17 @@ export function discoverSkills(workspace: string): SkillEntry[] {
       const manifest = JSON.parse(fs.readFileSync(resolveWorkspacePath(root, '.codex-plugin/plugin.json'), 'utf8'));
       if (typeof manifest.name === 'string' && manifest.name.trim()) scan(resolveWorkspacePath(root, 'skills'), `plugin: ${manifest.name}`, `${item.name}:`);
     } catch { /* An invalid plugin cannot introduce instructions. */ }
+  }
+  // Plugins from Alisa's store live outside the workspace: read SKILL.md only, never through a link.
+  for (const { plugin, dir } of pluginSkills.slice(0, 200)) {
+    try {
+      const file = path.join(dir, 'SKILL.md');
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size > 128000 || fs.lstatSync(dir).isSymbolicLink()) continue;
+      const content = fs.readFileSync(file, 'utf8');
+      const name = `${plugin}:${path.basename(dir)}`;
+      entries.set(name, { name, content, path: file, source: `plugin: ${plugin}`, category: 'plugin', description: content.match(/description:\s*["']?([^"\n\r]+)/i)?.[1] || 'Plugin skill instructions' });
+    } catch { /* A removed or unreadable plugin adds nothing. */ }
   }
   return [...entries.values()];
 }

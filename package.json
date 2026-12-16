@@ -1,6 +1,6 @@
 {
   "name": "project-alisa",
-  "version": "2.0.2",
+  "version": "2.2.3",
   "description": "Project Alisa Studio — Personal AI Coding & Automation Harness",
   "type": "module",
   "scripts": {
@@ -19,6 +19,8 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "clsx": "^2.1.1",
     "lucide-react": "^0.475.0",
     "react": "^18.3.1",

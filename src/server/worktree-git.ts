@@ -77,6 +77,8 @@ export interface WorktreeStatus {
   behind: number;
   lastCommit: { hash: string; subject: string; author: string; date: number } | null;
   missing: boolean;
+  /** An update from the main branch stopped at conflicts and waits to be resolved or aborted. */
+  merging?: boolean;
 }
 
 export interface ChangedFileDiff {
@@ -308,13 +310,14 @@ async function readLastCommit(worktreePath: string): Promise<WorktreeStatus['las
 
 export async function worktreeStatus(worktreePath: string, baseRef?: string): Promise<WorktreeStatus> {
   const base = baseRef ? validateRefName(baseRef) : 'HEAD';
-  const [branch, files, lastCommit, counts] = await Promise.all([
+  const [branch, files, lastCommit, counts, merging] = await Promise.all([
     currentBranch(worktreePath),
     runGit(worktreePath, ['status', '--porcelain=v1', '--untracked-files=all'])
       .then(result => parsePorcelainStatus(result.stdout))
       .catch(() => [] as WorktreeFileStatus[]),
     readLastCommit(worktreePath),
     countAheadBehind(worktreePath, base),
+    mergeInProgress(worktreePath).catch(() => false),
   ]);
   return {
     path: path.resolve(worktreePath),
@@ -327,6 +330,7 @@ export async function worktreeStatus(worktreePath: string, baseRef?: string): Pr
     behind: counts.behind,
     lastCommit,
     missing: false,
+    merging,
   };
 }
 
@@ -551,6 +555,46 @@ export interface MergeResult {
   conflicted: boolean;
   alreadyUpToDate: boolean;
   message: string;
+  /** Files that conflict; the main workspace is left untouched when there are any. */
+  conflicts?: string[];
+  strategy?: MergeStrategy;
+}
+
+/**
+ * How a worktree branch lands in the main workspace:
+ * - `merge`: a merge commit (`--no-ff`), the branch history stays.
+ * - `squash`: one new commit with all the branch's changes.
+ * - `rebase`: the branch is replayed on top of the main branch (inside the
+ *   worktree), then the main branch fast-forwards to it.
+ */
+export type MergeStrategy = 'merge' | 'squash' | 'rebase';
+
+export const MERGE_STRATEGIES: readonly MergeStrategy[] = ['merge', 'squash', 'rebase'];
+
+export interface MergePreview {
+  /** The branch checked out in the main workspace, or null when detached. */
+  target: string | null;
+  /** Merges without conflicts. */
+  clean: boolean;
+  conflicts: string[];
+  /** Every commit of the branch is already in the target. */
+  alreadyMerged: boolean;
+  /** Commits on the branch that the target lacks, and the reverse. */
+  ahead: number;
+  behind: number;
+}
+
+/** Run git and report a non-zero exit instead of throwing (merge-tree exits 1 on conflicts). */
+async function runGitStatus(cwd: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await exec('git', args, { cwd, windowsHide: true, timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
+    return { code: 0, stdout, stderr };
+  } catch (error: any) {
+    if (typeof error?.code !== 'number') {
+      throw new GitCommandError(args, String(error?.stderr ?? ''), `git ${args[0]} failed: ${error instanceof Error ? error.message : 'unknown error'}`, error?.code);
+    }
+    return { code: error.code, stdout: String(error.stdout ?? ''), stderr: String(error.stderr ?? '') };
+  }
 }
 
 export async function isWorktreeClean(cwd: string): Promise<boolean> {
@@ -559,37 +603,169 @@ export async function isWorktreeClean(cwd: string): Promise<boolean> {
 }
 
 /**
+ * What merging `branch` into the main workspace's branch would do, without
+ * touching any working tree (`git merge-tree --write-tree`, git 2.38+).
+ */
+export async function previewMerge(options: { repoRoot: string; mainWorktreePath: string; branch: string }): Promise<MergePreview> {
+  const branch = validateBranchName(options.branch);
+  const target = await currentBranch(options.mainWorktreePath);
+  const targetRef = target ?? 'HEAD';
+  const counts = await runGitStatus(options.repoRoot, ['rev-list', '--left-right', '--count', `${targetRef}...${branch}`]);
+  if (counts.code !== 0) throw new Error(`Cannot compare ${branch} with ${targetRef}: ${counts.stderr.trim()}`);
+  const [behind = '0', ahead = '0'] = counts.stdout.trim().split(/\s+/);
+  const preview: MergePreview = { target, clean: true, conflicts: [], alreadyMerged: Number(ahead) === 0, ahead: Number(ahead) || 0, behind: Number(behind) || 0 };
+  if (preview.alreadyMerged) return preview;
+  const result = await runGitStatus(options.repoRoot, ['merge-tree', '--write-tree', '--name-only', '--no-messages', targetRef, branch]);
+  if (result.code === 0) return preview;
+  if (result.code !== 1) {
+    throw new GitCommandError(['merge-tree'], result.stderr.trim(), `git merge-tree failed: ${result.stderr.trim() || `exit ${result.code}`}`);
+  }
+  // First line: the tree git would write. Then one conflicted path per line.
+  const conflicts = [...new Set(result.stdout.split('\n').slice(1).map(line => line.trim()).filter(Boolean))];
+  return { ...preview, clean: false, conflicts };
+}
+
+function conflictMessage(target: string | null, conflicts: string[]): string {
+  const files = conflicts.slice(0, 8).join(', ') + (conflicts.length > 8 ? ` and ${conflicts.length - 8} more` : '');
+  return `Merging would conflict in ${files || 'some files'}. The main workspace was not changed: update the worktree from ${target ?? 'the main branch'} and resolve the conflicts there, then merge again.`;
+}
+
+/**
  * Merge an orchestrator branch back into the main worktree.
  *
  * Refuses to touch a dirty main worktree: a merge there can interleave with
- * uncommitted user edits in ways that are hard to recover.
+ * uncommitted user edits in ways that are hard to recover. A merge that would
+ * conflict is refused up front, and one that conflicts anyway is rolled back,
+ * so the main workspace is never left half merged.
  */
 export async function mergeBranch(options: {
   repoRoot: string;
   mainWorktreePath: string;
   branch: string;
   message?: string;
+  strategy?: MergeStrategy;
+  /** The branch's own checkout; required for `rebase`. */
+  worktreePath?: string;
 }): Promise<MergeResult> {
   const branch = validateBranchName(options.branch);
+  const strategy: MergeStrategy = options.strategy ?? 'merge';
+  if (!MERGE_STRATEGIES.includes(strategy)) throw new Error(`Unknown merge strategy: ${strategy}`);
   if (!(await isWorktreeClean(options.mainWorktreePath))) {
     throw new Error('Commit or discard the changes in the main workspace before merging');
   }
   if (!(await refExists(options.repoRoot, branch))) {
     throw new Error(`Branch ${branch} no longer exists`);
   }
-  const targetBranch = await currentBranch(options.mainWorktreePath);
-  const args = ['merge', '--no-ff', '-m', options.message?.trim() || `Merge ${branch} into ${targetBranch ?? 'main'}`, branch];
-  try {
-    const { stdout } = await runGit(options.mainWorktreePath, args);
-    const text = stdout.trim();
-    if (/already up to date/i.test(text)) return { merged: false, conflicted: false, alreadyUpToDate: true, message: text };
-    return { merged: true, conflicted: false, alreadyUpToDate: false, message: text };
-  } catch (error) {
-    if (error instanceof GitCommandError && /conflict/i.test(error.stderr)) {
-      return { merged: false, conflicted: true, alreadyUpToDate: false, message: error.stderr };
-    }
-    throw error;
+  const preview = await previewMerge({ repoRoot: options.repoRoot, mainWorktreePath: options.mainWorktreePath, branch });
+  const target = preview.target;
+  if (preview.alreadyMerged) {
+    return { merged: false, conflicted: false, alreadyUpToDate: true, message: `Already up to date: ${target ?? 'HEAD'} has every commit of ${branch}`, strategy };
   }
+  if (!preview.clean) {
+    return { merged: false, conflicted: true, alreadyUpToDate: false, message: conflictMessage(target, preview.conflicts), conflicts: preview.conflicts, strategy };
+  }
+  const message = options.message?.trim() || (strategy === 'squash' ? `Squash ${branch} into ${target ?? 'main'}` : `Merge ${branch} into ${target ?? 'main'}`);
+  const main = options.mainWorktreePath;
+
+  if (strategy === 'rebase') {
+    if (!target) throw new Error('Rebase needs a branch checked out in the main workspace');
+    const worktreePath = options.worktreePath;
+    if (!worktreePath) throw new Error('Rebase needs the worktree folder');
+    if (!(await isWorktreeClean(worktreePath))) throw new Error('Commit or discard the changes in the worktree before rebasing it');
+    const rebase = await runGitStatus(worktreePath, ['rebase', target]);
+    if (rebase.code !== 0) {
+      const conflicts = await conflictedFiles(worktreePath).catch(() => [] as string[]);
+      await runGitStatus(worktreePath, ['rebase', '--abort']);
+      return { merged: false, conflicted: true, alreadyUpToDate: false, message: conflictMessage(target, conflicts), conflicts, strategy };
+    }
+    const forward = await runGitStatus(main, ['merge', '--ff-only', branch]);
+    if (forward.code !== 0) throw new Error(`Fast-forward of ${target} failed: ${(forward.stderr || forward.stdout).trim()}`);
+    return { merged: true, conflicted: false, alreadyUpToDate: false, message: `Rebased ${branch} onto ${target} and fast-forwarded ${target}`, strategy };
+  }
+
+  if (strategy === 'squash') {
+    const squash = await runGitStatus(main, ['merge', '--squash', branch]);
+    if (squash.code !== 0) {
+      const conflicts = await conflictedFiles(main).catch(() => [] as string[]);
+      await runGitStatus(main, ['reset', '--merge']);
+      return { merged: false, conflicted: true, alreadyUpToDate: false, message: conflictMessage(target, conflicts), conflicts, strategy };
+    }
+    if (await isWorktreeClean(main)) {
+      return { merged: false, conflicted: false, alreadyUpToDate: true, message: `Nothing to squash: ${target ?? 'HEAD'} already has these changes`, strategy };
+    }
+    const commit = await runGitStatus(main, ['commit', '-m', message]);
+    if (commit.code !== 0) {
+      await runGitStatus(main, ['reset', '--merge']);
+      throw new Error(`Squash commit failed: ${(commit.stderr || commit.stdout).trim()}`);
+    }
+    return { merged: true, conflicted: false, alreadyUpToDate: false, message: `Squashed ${branch} into one commit on ${target ?? 'HEAD'}`, strategy };
+  }
+
+  const merge = await runGitStatus(main, ['merge', '--no-ff', '-m', message, branch]);
+  if (merge.code !== 0) {
+    const conflicts = await conflictedFiles(main).catch(() => [] as string[]);
+    await runGitStatus(main, ['merge', '--abort']);
+    if (conflicts.length || /conflict/i.test(merge.stdout + merge.stderr)) {
+      return { merged: false, conflicted: true, alreadyUpToDate: false, message: conflictMessage(target, conflicts), conflicts, strategy };
+    }
+    throw new Error(`git merge failed: ${(merge.stderr || merge.stdout).trim()}`);
+  }
+  const text = merge.stdout.trim();
+  if (/already up to date/i.test(text)) return { merged: false, conflicted: false, alreadyUpToDate: true, message: text, strategy };
+  return { merged: true, conflicted: false, alreadyUpToDate: false, message: text, strategy };
+}
+
+export interface UpdateResult {
+  updated: boolean;
+  conflicted: boolean;
+  alreadyUpToDate: boolean;
+  /** Files left with conflict markers in the worktree, for the agent or you to resolve. */
+  conflicts: string[];
+  message: string;
+}
+
+/**
+ * Bring the main branch's new commits into a worktree (`git merge <target>`
+ * inside the worktree). Conflicts stay in the worktree, where the agent that
+ * owns it can resolve them; `abortWorktreeUpdate` undoes the attempt.
+ */
+export async function updateWorktreeFromBase(options: { worktreePath: string; target: string }): Promise<UpdateResult> {
+  const target = validateBranchName(options.target);
+  if (await mergeInProgress(options.worktreePath)) {
+    throw new Error('This worktree is already in the middle of a merge: resolve and commit it, or abort it');
+  }
+  if (!(await isWorktreeClean(options.worktreePath))) {
+    throw new Error('Commit or discard the changes in the worktree before updating it');
+  }
+  const result = await runGitStatus(options.worktreePath, ['merge', '--no-edit', '-m', `Update from ${target}`, target]);
+  const text = (result.stdout + result.stderr).trim();
+  if (result.code === 0) {
+    if (/already up to date/i.test(text)) return { updated: false, conflicted: false, alreadyUpToDate: true, conflicts: [], message: `Already up to date with ${target}` };
+    return { updated: true, conflicted: false, alreadyUpToDate: false, conflicts: [], message: `Merged ${target} into the worktree` };
+  }
+  const conflicts = await conflictedFiles(options.worktreePath).catch(() => [] as string[]);
+  if (!conflicts.length) {
+    await runGitStatus(options.worktreePath, ['merge', '--abort']);
+    throw new Error(`git merge ${target} failed: ${text}`);
+  }
+  return {
+    updated: false,
+    conflicted: true,
+    alreadyUpToDate: false,
+    conflicts,
+    message: `${target} conflicts with this worktree in ${conflicts.join(', ')}. Resolve the markers and commit, or abort the update.`,
+  };
+}
+
+export async function mergeInProgress(cwd: string): Promise<boolean> {
+  const result = await runGitStatus(cwd, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
+  return result.code === 0;
+}
+
+/** Undo an update that stopped at conflicts. */
+export async function abortWorktreeUpdate(worktreePath: string): Promise<void> {
+  if (!(await mergeInProgress(worktreePath))) throw new Error('There is no update to abort in this worktree');
+  await runGit(worktreePath, ['merge', '--abort']);
 }
 
 export async function abortMerge(mainWorktreePath: string): Promise<void> {

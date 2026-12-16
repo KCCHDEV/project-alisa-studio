@@ -1,12 +1,15 @@
+[workspace]
+members = [".", "crates/alisa-core"]
+
 [package]
 name = "app"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Project Alisa Studio desktop shell"
+authors = ["Yurachi STUDIO"]
 license = ""
 repository = ""
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.80"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -24,3 +27,5 @@ log = "0.4"
 tauri = { version = "2.11.3", features = [] }
 tauri-plugin-log = "2"
 rfd = "0.17.2"
+alisa-core = { path = "crates/alisa-core" }
+tauri-plugin-updater = { version = "~2.12.0", default-features = false, features = ["rustls-tls"] }

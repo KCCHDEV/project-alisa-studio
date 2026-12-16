@@ -211,6 +211,39 @@ test('resolveExecutable finds a real binary and reports missing ones as null', (
   expect(resolveExecutable('definitely-not-a-real-binary-xyz')).toBeNull();
 });
 
+test('on Windows the npm .cmd shim wins over the POSIX script beside it', () => {
+  if (process.platform !== 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'alisa-npm-shim-'));
+  const previousPath = process.env.PATH;
+  try {
+    // What `npm install -g` writes: a sh script, a .cmd shim and a .ps1 shim.
+    writeFileSync(join(dir, 'alisa-shim-cli'), '#!/bin/sh\nexec node cli.js "$@"\n');
+    writeFileSync(join(dir, 'alisa-shim-cli.ps1'), 'node cli.js $args\n');
+    writeFileSync(join(dir, 'alisa-shim-cli.cmd'), '@node cli.js %*\r\n');
+    process.env.PATH = `${dir};${previousPath ?? ''}`;
+    expect(resolveExecutable('alisa-shim-cli')?.toLowerCase()).toBe(join(dir, 'alisa-shim-cli.cmd').toLowerCase());
+  } finally {
+    process.env.PATH = previousPath;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** Put stand-in executables for the given CLIs first on PATH. */
+function withFakeClis<T>(names: string[], body: () => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), 'alisa-fake-clis-'));
+  const previousPath = process.env.PATH;
+  for (const name of names) {
+    const file = join(dir, process.platform === 'win32' ? `${name}.cmd` : name);
+    writeFileSync(file, process.platform === 'win32' ? '@exit /b 0\r\n' : '#!/bin/sh\nexit 0\n');
+    if (process.platform !== 'win32') execFileSync('chmod', ['+x', file]);
+  }
+  process.env.PATH = `${dir}${require('node:path').delimiter}${previousPath ?? ''}`;
+  return body().finally(() => {
+    process.env.PATH = previousPath;
+    rmSync(dir, { recursive: true, force: true });
+  });
+}
+
 test('detectCliAgents reports every supported CLI with an installed flag', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'alisa-cli-'));
   try {
@@ -232,7 +265,8 @@ test('detectCliAgents reports every supported CLI with an installed flag', async
   }
 }, 30000);
 
-test('YOLO flags are verified against the installed CLI, not trusted blindly', async () => {
+test('YOLO flags are verified against the installed CLI, not trusted blindly', () => withFakeClis(['opencode', 'codex'], async () => {
+  // Help text is injected below; the stand-ins only make the CLIs "installed".
   const cwd = mkdtempSync(join(tmpdir(), 'alisa-cli-verify-'));
   try {
     const asked: string[][] = [];
@@ -278,7 +312,7 @@ test('YOLO flags are verified against the installed CLI, not trusted blindly', a
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
-}, 30000);
+}), 30000);
 
 /**
  * Register a throwaway CLI on PATH so the runner can be exercised without

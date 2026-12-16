@@ -1,10 +1,17 @@
-# Project Alisa Studio V2 — Release Guide
+# Project Alisa Studio release guide
 
-เอกสารนี้เป็นสัญญาของ release สำหรับแอป desktop native ของ Project Alisa Studio V2
+## 2.2.3 distribution
 
-ขอบเขตที่รับรองใน release นี้คือ desktop OS หลัก 3 กลุ่ม: Linux x64, Windows x64 และ macOS ตาม architecture ของ runner ที่ GitHub จัดให้. Android, iOS และ web/standalone browser ไม่รวมอยู่ใน release ชุดนี้
+[Version 2.2.3](https://github.com/KCCHDEV/project-alisa-studio/releases/tag/v2.2.3) was packaged manually for Windows x64 and Intel Mac. See the [changelog](../CHANGELOG.md) for the platform differences.
 
-## สิ่งที่ release ต้องมี
+- Reassemble the Windows EXE with `sh windows-assets/2.2.3/assemble.sh`. Verify its updater signature against the public key in the app before publishing.
+- The Intel DMG was created with hdiutil from the release app and an Applications shortcut. Verify the disk image and compare the mounted app with the original bundle. No Apple Developer ID signature or notarization is included.
+- The 2.2.3 latest.json lists only windows-x86_64. Mac users should download the DMG manually. For future releases, follow the [signing guide](UPDATES.md) to add signed Mac archives.
+- Verify SHA256SUMS.txt against the downloaded release assets.
+
+## Automated releases
+
+The following matrix describes CI targets. Publication from a version tag requires the updater signing secret and successful builds for every target.
 
 ทุก tag ที่ตรงกับ `v*` ใช้ `.github/workflows/ci-build.yml` ทำงานตามลำดับนี้:
 
@@ -19,11 +26,11 @@
 
 | Platform | Runner | Tauri bundle | ไฟล์หลัก | หมายเหตุ |
 | --- | --- | --- | --- | --- |
-| Linux x64 | `ubuntu-latest` | `deb,appimage` | `.deb`, `.AppImage` | runner ติดตั้ง WebKit/GTK dependencies และใช้ `NO_STRIP=true` สำหรับ ELF รุ่นใหม่ก่อน build |
+| Linux x64 | `ubuntu-24.04` | `deb,appimage` | `.deb`, `.AppImage` | runner ติดตั้ง WebKit/GTK dependencies และใช้ `NO_STRIP=true` สำหรับ ELF รุ่นใหม่ก่อน build |
 | Windows x64 | `windows-latest` | `nsis,msi` | `.exe`, `.msi` | WebView2 และ Windows build tools มีใน runner |
-| macOS | `macos-latest` | `dmg` | `.dmg` | artifact เป็น architecture เดียวกับ runner ที่ GitHub จัดให้ |
+| macOS | `macos-15 / macos-15-intel` | `dmg` | `.dmg` | artifact เป็น architecture เดียวกับ runner ที่ GitHub จัดให้ |
 
-ไฟล์ทุกชนิดจะอยู่ใน GitHub Release เดียวกัน และชื่อ artifact ของ CI แยกเป็น `alisa-linux-x64`, `alisa-windows-x64` และ `alisa-macos` เพื่อไม่ให้ไฟล์จากคนละระบบปะปนกัน
+ไฟล์ทุกชนิดจะอยู่ใน GitHub Release เดียวกัน และชื่อ artifact ของ CI แยกเป็น `alisa-linux-x64`, `alisa-windows-x64` และ `alisa-macos-aarch64`, `alisa-macos-x86_64` เพื่อไม่ให้ไฟล์จากคนละระบบปะปนกัน
 
 ## วิธีเลือกไฟล์
 

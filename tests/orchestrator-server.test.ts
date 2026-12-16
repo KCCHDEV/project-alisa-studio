@@ -28,25 +28,27 @@ function git(cwd: string, ...args: string[]) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
 }
 
-async function startHarness(options: { onRequest?: (messages: any[]) => any } = {}): Promise<Harness> {
+async function startHarness(options: { onRequest?: (messages: any[]) => any; gitWorkspace?: boolean } = {}): Promise<Harness> {
   const sandbox = mkdtempSync(join(tmpdir(), 'alisa-orch-'));
   const repo = join(sandbox, 'repo');
   mkdirSync(repo, { recursive: true });
-  git(repo, 'init', '-b', 'main');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  git(repo, 'config', 'user.name', 'Alisa Test');
-  mkdirSync(join(repo, 'src'));
-  writeFileSync(join(repo, 'README.md'), '# base\n');
-  writeFileSync(join(repo, 'src', 'index.ts'), 'export const value = 1;\n');
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-m', 'initial commit');
+  if (options.gitWorkspace !== false) {
+    git(repo, 'init', '-b', 'main');
+    git(repo, 'config', 'user.email', 'test@example.com');
+    git(repo, 'config', 'user.name', 'Alisa Test');
+    mkdirSync(join(repo, 'src'));
+    writeFileSync(join(repo, 'README.md'), '# base\n');
+    writeFileSync(join(repo, 'src', 'index.ts'), 'export const value = 1;\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-m', 'initial commit');
+  }
 
   const provider = Bun.serve({
     port: 0,
     async fetch(req) {
       const { messages } = await req.json() as any;
       const delta = options.onRequest
-        ? options.onRequest(messages)
+        ? await options.onRequest(messages)
         : { content: 'Nothing to do.' };
       return new Response(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n`);
     },
@@ -107,6 +109,59 @@ async function postJson(base: string, route: string, body: unknown) {
     body: JSON.stringify(body),
   });
 }
+
+test.each(['start_task', 'super_agent_start'] as const)(
+  'a reconnected view only stops the run it explicitly selects (%s)',
+  async type => {
+    let allowResponse!: () => void;
+    const providerGate = new Promise<void>(resolve => { allowResponse = resolve; });
+    const harness = await startHarness({
+      gitWorkspace: false,
+      onRequest: async () => { await providerGate; return { content: 'Done.' }; },
+    });
+    const url = `${harness.base.replace('http', 'ws')}/ws`;
+    const original = new WebSocket(url);
+    const reconnected = new WebSocket(url);
+    const send = (socket: WebSocket, event: unknown) => socket.send(JSON.stringify(event));
+    const next = (socket: WebSocket, type: string) => new Promise<any>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        socket.off('message', receive);
+        reject(new Error(`Did not receive ${type}`));
+      }, 10_000);
+      const receive = (data: WebSocket.RawData) => {
+        const frame = JSON.parse(data.toString());
+        if (frame.type !== type) return;
+        clearTimeout(timer);
+        socket.off('message', receive);
+        resolve(frame);
+      };
+      socket.on('message', receive);
+    });
+
+    try {
+      await Promise.all([next(original, 'orchestrator_snapshot'), next(reconnected, 'orchestrator_snapshot')]);
+      const started = next(reconnected, 'orchestrator_run_started');
+      send(original, { type, prompt: 'Explain this project', goal: 'Explain this project', mode: 'ask' });
+      const { run } = await started;
+      original.close();
+
+      const snapshot = next(reconnected, 'orchestrator_snapshot');
+      send(reconnected, { type: 'abort_task' });
+      send(reconnected, { type: 'orchestrator_request' });
+      expect((await snapshot).runs.find((entry: any) => entry.id === run.id)?.detail).not.toBe('Stopped by user');
+
+      const finished = next(reconnected, 'orchestrator_run_finished');
+      send(reconnected, { type: 'abort_task', runId: run.id });
+      expect((await finished).run).toMatchObject({ id: run.id, status: 'cancelled' });
+    } finally {
+      allowResponse();
+      original.close();
+      reconnected.close();
+      await harness.stop();
+    }
+  },
+  30000,
+);
 
 test('two agents run in parallel, each inside its own worktree', async () => {
   // Each agent writes a distinct file so we can prove which checkout it touched.

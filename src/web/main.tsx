@@ -1,9 +1,11 @@
+import { version } from '../../package.json';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { useEffect, useState } from 'react';
 import { isTauriEnvironment } from './desktop.ts';
 import App from './AppV2.tsx';
 import './index.css';
+import './pixel-studio.css';
 
 function DesktopOnlyNotice() {
   return (
@@ -77,7 +79,7 @@ function StartupOverlay() {
       <div className="alisa-boot-inner">
         <div className="alisa-boot-avatar-wrap">
           <img
-            src="./avatar.png"
+            src="./art/avatar.png"
             alt="Alisa"
             className="alisa-boot-avatar"
             onError={(e) => {
@@ -92,7 +94,7 @@ function StartupOverlay() {
           PROJECT ALISA <span className="alisa-boot-accent">STUDIO</span>
         </div>
         <div className="alisa-boot-version">
-          <span>V2.0.1</span>
+          <span>V{version}</span>
           <span className="alisa-boot-dot">·</span>
           <span>AI CODING &amp; AUTOMATION WORKSPACE</span>
         </div>

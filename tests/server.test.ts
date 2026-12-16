@@ -172,7 +172,9 @@ test('backend YOLO mode runs an approval-gated terminal tool without an approval
 test('goal persistence and staged swarm are exposed through the native backend protocol', async () => {
   const root = mkdtempSync(join(tmpdir(), 'alisa-server-swarm-'));
   let providerRequests = 0;
-  const provider = Bun.serve({ port: 0, async fetch() {
+  const contexts: string[] = [];
+  const provider = Bun.serve({ port: 0, async fetch(req) {
+    contexts.push(JSON.stringify((await req.json() as any).messages));
     providerRequests++;
     return new Response(`data: ${JSON.stringify({ model: 'resolved/swarm-model', choices: [{ delta: { content: 'Worker completed its report.' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n`, { headers: { 'Content-Type': 'text/event-stream' } });
   }});
@@ -192,9 +194,11 @@ test('goal persistence and staged swarm are exposed through the native backend p
     const initial = await (await fetch(`${base}/api/sessions`)).json() as any;
     const goalResponse = await fetch(`${base}/api/goals`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId: initial.sessionId, goal: { title: 'Ship swarm protocol', description: 'Keep the agents observable', status: 'active', progress: 10, steps: [] } }),
+      body: JSON.stringify({ sessionId: initial.sessionId, goal: { title: 'สร้างระบบ CDN', description: '', status: 'active', progress: 0, steps: [{ id: 'one', title: 'Check the file list', status: 'completed' }] } }),
     });
     expect(goalResponse.status).toBe(200);
+    const readGoal = async () => (await (await fetch(base + '/api/sessions?id=' + initial.sessionId)).json() as any).goal;
+    expect(await readGoal()).toMatchObject({ title: 'สร้างระบบ CDN', description: '', progress: 0 });
     const swarmMode = await fetch(`${base}/api/sessions/action`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: initial.sessionId, action: 'set_swarm', swarm: true }),
@@ -219,7 +223,14 @@ test('goal persistence and staged swarm are exposed through the native backend p
     expect(sessionSaved.agents).toHaveLength(4);
     expect(sessionSaved.agents.every((agent: any) => agent.status === 'done')).toBe(true);
     expect(events.some(event => event.type === 'context_usage')).toBe(true);
-    expect(saved.goal.title).toBe('Ship swarm protocol');
+    expect(saved.goal.title).toBe('สร้างระบบ CDN');
+    expect(contexts.every(context => context.includes('สร้างระบบ CDN') && context.includes('Check the file list'))).toBe(true);
+    const clear = await fetch(base + '/api/goals', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: initial.sessionId, goal: null }),
+    });
+    expect(clear.ok).toBe(true);
+    expect(await readGoal()).toBeUndefined();
     expect(saved.messages.filter((message: any) => message.role === 'user')).toHaveLength(1);
     expect(saved.messages.filter((message: any) => message.role === 'assistant').every((message: any) => message.metadata.model === 'resolved/swarm-model')).toBe(true);
     expect(providerRequests).toBe(4);

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useSyncExternalStore } from 'react';
 import {
   Volume2,
   VolumeX,
@@ -29,7 +29,7 @@ import {
   toggleSound,
   getSoundVolume,
   setSoundVolume,
-  type ChimeType,
+  subscribeSoundSettings,
 } from '../audio/sound-fx';
 import { triggerConfetti } from './ConfettiCanvas';
 import type { SwarmAgent, SwarmAgentRole } from '../../core/types';
@@ -92,19 +92,13 @@ export const ChibiSwarmPanel: React.FC<ChibiSwarmPanelProps> = ({
   className = '',
 }) => {
   const [collapsed, setCollapsed] = useState<boolean>(false);
-  const [soundOn, setSoundOn] = useState(true);
-  const [volume, setVolume] = useState<number>(85);
+  const soundOn = useSyncExternalStore(subscribeSoundSettings, isSoundEnabled);
+  const volume = useSyncExternalStore(subscribeSoundSettings, getSoundVolume);
   const [showVolumePopup, setShowVolumePopup] = useState(false);
   const [thought, setThought] = useState(IDLE_QUOTES[0]);
   const [sizeScale, setSizeScale] = useState<'sm' | 'md' | 'lg'>('md');
 
   const prevBusyRef = useRef(busy);
-  const prevStatusRef = useRef(status);
-
-  useEffect(() => {
-    setSoundOn(isSoundEnabled());
-    setVolume(getSoundVolume());
-  }, []);
 
   const toggleCollapse = () => {
     setCollapsed(prev => !prev);
@@ -121,19 +115,13 @@ export const ChibiSwarmPanel: React.FC<ChibiSwarmPanelProps> = ({
     playChime('click');
   };
 
-  // Sound triggers
+  // Celebrate a successful task when the companion is visible.
   useEffect(() => {
     const wasBusy = prevBusyRef.current;
-    const prevStatus = prevStatusRef.current;
     prevBusyRef.current = busy;
-    prevStatusRef.current = status;
-
-    if (!wasBusy && busy) playChime('start');
-    if (wasBusy && !busy && (lastRunStatus === 'completed' || status === 'idle' || status === 'done')) {
-      playChime('success');
+    if (wasBusy && !busy && (lastRunStatus === 'completed' || status === 'done')) {
       triggerConfetti();
     }
-    if (status === 'error' && prevStatus !== 'error') playChime('error');
   }, [busy, status, lastRunStatus]);
 
   // Active swarm role
@@ -189,21 +177,20 @@ export const ChibiSwarmPanel: React.FC<ChibiSwarmPanelProps> = ({
 
   const handleSoundToggle = (e: React.MouseEvent) => {
     e.stopPropagation();
-    const next = toggleSound();
-    setSoundOn(next);
+    toggleSound();
   };
 
   const handleVolumeChange = (newVal: number) => {
-    setVolume(newVal);
     setSoundVolume(newVal);
+    if (!soundOn) setSoundEnabled(true);
   };
 
   // Determine effective chibi image: if swarm worker active, use related pose
   const effectiveSrc = useMemo(() => {
     if (swarmEnabled && activeWorker?.status === 'working') {
-      if (activeWorker.role === 'builder') return './yurachi-chibi-coding.webp';
-      if (activeWorker.role === 'reviewer') return './yurachi-chibi-review.webp';
-      if (activeWorker.role === 'explorer' || activeWorker.role === 'planner') return './yurachi-chibi-thinking.webp';
+      if (activeWorker.role === 'builder') return './art/coding.png';
+      if (activeWorker.role === 'reviewer') return './art/review.png';
+      if (activeWorker.role === 'explorer' || activeWorker.role === 'planner') return './art/thinking.png';
     }
     return companionSrc;
   }, [swarmEnabled, activeWorker, companionSrc]);
@@ -319,8 +306,8 @@ export const ChibiSwarmPanel: React.FC<ChibiSwarmPanelProps> = ({
 
   // Visual image dimensions
   const imageDimensions = docked
-    ? (sizeScale === 'lg' ? 'h-32 w-32' : sizeScale === 'sm' ? 'h-20 w-20' : 'h-26 w-26')
-    : (sizeScale === 'lg' ? 'h-48 w-48' : sizeScale === 'sm' ? 'h-28 w-28' : 'h-38 w-38');
+    ? (sizeScale === 'lg' ? 'h-32 w-32' : sizeScale === 'sm' ? 'h-20 w-20' : 'h-[104px] w-[104px]')
+    : (sizeScale === 'lg' ? 'h-48 w-48' : sizeScale === 'sm' ? 'h-28 w-28' : 'h-[152px] w-[152px]');
 
   const containerClasses = docked
     ? `shrink-0 w-full border-t border-white/[0.1] bg-gradient-to-b from-[#101322]/95 to-[#0b0d17]/98 shadow-[0_-8px_30px_rgba(0,0,0,0.45)] backdrop-blur-xl transition-all duration-300 select-none overflow-hidden ${className}`
@@ -389,21 +376,14 @@ export const ChibiSwarmPanel: React.FC<ChibiSwarmPanelProps> = ({
                     min="0"
                     max="100"
                     value={soundOn ? volume : 0}
-                    onChange={e => {
-                      const v = Number(e.target.value);
-                      if (!soundOn) setSoundOn(true);
-                      handleVolumeChange(v);
-                    }}
+                    onChange={event => handleVolumeChange(Number(event.target.value))}
                     className="w-full accent-pink-400 h-1.5 bg-white/10 rounded cursor-pointer"
                   />
 
                   <div className="flex items-center justify-between pt-1 border-t border-white/[0.08]">
                     <button
                       type="button"
-                      onClick={() => {
-                        const next = toggleSound();
-                        setSoundOn(next);
-                      }}
+                      onClick={toggleSound}
                       className="text-[10px] text-slate-400 hover:text-pink-300 font-medium"
                     >
                       {soundOn ? 'Mute' : 'Unmute'}
@@ -411,16 +391,8 @@ export const ChibiSwarmPanel: React.FC<ChibiSwarmPanelProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => {
-                        if (!soundOn || volume === 0) {
-                          const newVol = volume === 0 ? 85 : volume;
-                          setSoundOn(true);
-                          setSoundEnabled(true);
-                          setVolume(newVol);
-                          setSoundVolume(newVol);
-                        }
-                        void playChime('start', { force: true });
-                      }}
+                      disabled={!volume}
+                      onClick={() => void playChime('start', { force: true })}
                       className="flex items-center gap-1 text-[10px] text-pink-300 hover:text-pink-200 font-medium bg-pink-500/15 px-2 py-0.5 rounded border border-pink-500/30 active:scale-95 transition"
                     >
                       <Play className="h-2.5 w-2.5 fill-current" /> Test

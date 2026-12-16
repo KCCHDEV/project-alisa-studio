@@ -1,11 +1,8 @@
 import { useMemo, useState } from 'react';
 import {
-  Bell,
-  CheckCircle2,
   ChevronRight,
   FolderPlus,
   GitBranch,
-  LayoutGrid,
   Loader2,
   Plus,
   RefreshCcw,
@@ -25,7 +22,11 @@ interface ProjectsRailProps {
   loading: boolean;
   onSelect: (tabId: string) => void;
   onRefresh: () => void;
-  onNewProject: () => void;
+  /** Open a project: a recent one by path, or pick a folder when no path is given. */
+  onOpenProject: (path?: string) => void;
+  onOpenSettings: () => void;
+  /** Open the new-agent form; absent when worktrees can't be made here. */
+  onNewAgent?: () => void;
 }
 
 function runDot(run?: RunSnapshot): { color: string; label: string } {
@@ -41,8 +42,9 @@ function runDot(run?: RunSnapshot): { color: string; label: string } {
  * the active one expanding into its worktrees so each agent has a visible home.
  */
 export function ProjectsRail(props: ProjectsRailProps) {
-  const { projects, repo, worktrees, runs, activeTabId, loading, onSelect, onRefresh, onNewProject } = props;
-  const [expanded, setExpanded] = useState<string[]>([]);
+  const { projects, repo, worktrees, runs, activeTabId, loading, onSelect, onRefresh, onOpenProject, onOpenSettings, onNewAgent } = props;
+  // The open project starts expanded so its worktrees are in view.
+  const [collapsed, setCollapsed] = useState<string[]>([]);
   const [filter, setFilter] = useState('');
 
   const visibleProjects = useMemo(() => {
@@ -51,9 +53,8 @@ export function ProjectsRail(props: ProjectsRailProps) {
     return projects.filter(project => project.name.toLowerCase().includes(query));
   }, [projects, filter]);
 
-  const activeProject = projects.find(project => project.active);
   const toggle = (path: string) => {
-    setExpanded(current => current.includes(path) ? current.filter(item => item !== path) : [...current, path]);
+    setCollapsed(current => current.includes(path) ? current.filter(item => item !== path) : [...current, path]);
   };
 
   return (
@@ -71,17 +72,17 @@ export function ProjectsRail(props: ProjectsRailProps) {
         </label>
       </div>
 
-      <nav className="space-y-0.5 px-2 pb-2 text-xs text-slate-400">
-        {[
-          { icon: LayoutGrid, label: 'Automations' },
-          { icon: Bell, label: 'Tasks' },
-        ].map(entry => (
-          <button key={entry.label} type="button" onClick={onNewProject} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-white/[0.05] hover:text-slate-200">
-            <entry.icon className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-            {entry.label}
-          </button>
-        ))}
-      </nav>
+      <div className="px-2.5 pb-2.5">
+        <button
+          type="button"
+          onClick={onNewAgent}
+          disabled={!onNewAgent}
+          title={onNewAgent ? 'A task and an agent, in its own worktree' : repo?.reason ?? 'Worktrees need a Git repository'}
+          className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-pink-300/25 bg-pink-300/10 px-2.5 py-1.5 text-xs font-semibold text-pink-100 hover:bg-pink-300/20 disabled:opacity-40"
+        >
+          <Plus className="h-3.5 w-3.5" /> New agent
+        </button>
+      </div>
 
       <div className="flex items-center gap-1 border-y border-white/[0.07] px-3 py-1.5">
         <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-600">Projects</span>
@@ -89,7 +90,7 @@ export function ProjectsRail(props: ProjectsRailProps) {
           <button type="button" onClick={onRefresh} className="rounded p-1 text-slate-600 hover:bg-white/[0.06] hover:text-slate-300" title="Refresh">
             <RefreshCcw className={'h-3.5 w-3.5 ' + (loading ? 'animate-spin' : '')} />
           </button>
-          <button type="button" onClick={onNewProject} className="rounded p-1 text-slate-600 hover:bg-white/[0.06] hover:text-slate-300" title="Open another project">
+          <button type="button" onClick={() => onOpenProject()} className="rounded p-1 text-slate-600 hover:bg-white/[0.06] hover:text-slate-300" title="Open another project">
             <FolderPlus className="h-3.5 w-3.5" />
           </button>
         </div>
@@ -97,8 +98,8 @@ export function ProjectsRail(props: ProjectsRailProps) {
 
       <div className="tab-scroll min-h-0 flex-1 overflow-y-auto p-2">
         {visibleProjects.map(project => {
-          const isExpanded = expanded.includes(project.path);
           const isActiveProject = project.active;
+          const isExpanded = isActiveProject && !collapsed.includes(project.path);
           return (
             <div key={project.path} className="mb-1">
               <div
@@ -106,9 +107,9 @@ export function ProjectsRail(props: ProjectsRailProps) {
               >
                 <button
                   type="button"
-                  onClick={() => isActiveProject ? toggle(project.path) : onNewProject()}
+                  onClick={() => isActiveProject ? toggle(project.path) : onOpenProject(project.path)}
                   className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                  title={project.path}
+                  title={isActiveProject ? project.path : `Open ${project.path}`}
                 >
                   <ChevronRight className={'h-3 w-3 shrink-0 text-slate-600 transition-transform ' + (isExpanded ? 'rotate-90' : '')} />
                   <span className="min-w-0 flex-1 truncate text-xs text-slate-200">{project.name}</span>
@@ -157,7 +158,7 @@ export function ProjectsRail(props: ProjectsRailProps) {
                   })}
 
                   {repo?.available && !worktrees.length && (
-                    <p className="px-2 py-1.5 text-[10px] text-slate-600">No worktrees yet — create one from the tab bar.</p>
+                    <p className="px-2 py-1.5 text-[10px] text-slate-600">No worktrees yet. New agent makes one per task.</p>
                   )}
                 </div>
               )}
@@ -169,8 +170,8 @@ export function ProjectsRail(props: ProjectsRailProps) {
       </div>
 
       <div className="flex shrink-0 items-center gap-1 border-t border-white/[0.07] p-2">
-        <button type="button" className="rounded-lg p-1.5 text-slate-600 hover:bg-white/[0.06] hover:text-slate-300" title="Settings"><Settings className="h-3.5 w-3.5" /></button>
-        <button type="button" onClick={onNewProject} className="ml-auto rounded-lg p-1.5 text-slate-600 hover:bg-white/[0.06] hover:text-slate-300" title="Add project"><Plus className="h-3.5 w-3.5" /></button>
+        <button type="button" onClick={onOpenSettings} className="rounded-lg p-1.5 text-slate-600 hover:bg-white/[0.06] hover:text-slate-300" title="Settings"><Settings className="h-3.5 w-3.5" /></button>
+        <button type="button" onClick={() => onOpenProject()} className="ml-auto rounded-lg p-1.5 text-slate-600 hover:bg-white/[0.06] hover:text-slate-300" title="Add project"><FolderPlus className="h-3.5 w-3.5" /></button>
       </div>
     </aside>
   );

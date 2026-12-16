@@ -8,6 +8,8 @@
 
 # ✦ Project Alisa Studio
 
+[Download 2.2.3](https://github.com/KCCHDEV/project-alisa-studio/releases/tag/v2.2.3) · [Changelog](CHANGELOG.md)
+
 ### Cute desktop AI coding workspace for real projects, local tools, and OmniRoute
 
 **Codex-style workflow · Streaming Agent · Local Files & Terminal · OpenAI-compatible Gateway**
@@ -50,12 +52,13 @@ Repository นี้มีเฉพาะ source code ของแอป ไม�
 | 🧾 | **Model Attribution** | ทุกคำตอบใหม่ระบุ `via <resolved model>` ว่าตอบจาก model/route ใด |
 | 📁 | **Project Workspace** | เลือกโฟลเดอร์โปรเจกต์ แล้วอ่าน/ค้นหา/แก้ไฟล์ภายใน workspace |
 | 🛠️ | **Local Tools** | File read/write/patch/search, persistent goal และ terminal command พร้อม timeout |
-| 🖥️ | **Integrated Terminal** | local shell แบบ persistent และ remote SSH session ในแอปเดียว โดยไม่บันทึก password หรือ private key |
+| 🖥️ | **Integrated Terminal** | terminal PTY จริง (xterm.js) รองรับสี/TUI/resize, split 2 จอ, shell อยู่รอดแม้ backend restart และ remote SSH session โดยไม่บันทึก password หรือ private key |
+| 🤖 | **Agent Tabs** | ใน worktree เปิดแท็บ Claude Code / Codex / OpenCode / Gemini … แบบ interactive ต่อ worktree พร้อมจุดสถานะ working / idle / รอคำตอบ และแจ้งเตือนเมื่อ agent ต้องการคุณ |
 | 🐝 | **Agent Swarm** | staged Explorer → Planner → Builder → Reviewer พร้อมสถานะ worker และเวลารัน |
 | ⚡ | **YOLO Mode** | เปิด/ปิดโหมดที่ข้าม approval prompt สำหรับเครื่องมือที่ถูกกำกับสิทธิ์ โดยค่าเริ่มต้นปิดและบันทึกถาวร |
 | 📊 | **Context Window** | แสดง token estimate, max context ของ model และ automatic compaction |
 | ↩️ | **Snapshots / Rollback** | เก็บ snapshot ก่อน file write/patch ที่รองรับ เพื่อย้อนการแก้ไขล่าสุด |
-| 🧩 | **Skills** | โหลด Hermes-style `SKILL.md` และ workspace skills |
+| 🧩 | **Skills & Plugins** | ติดตั้ง skill / Claude Code plugin จาก GitHub หรือโฟลเดอร์ แนะนำอัตโนมัติตาม stack ของโปรเจกต์ เปิดคลิกเดียวต่อโปรเจกต์; ตัวที่รันโปรแกรมต้องยืนยันก่อน |
 | 🔌 | **Preinstalled MCP + Computer Use** | bundled skills พร้อมตรวจ MCP config และ desktop input bridge แบบ read-only; ไม่รัน external process เอง |
 | 🕘 | **Project History** | เก็บบทสนทนาตาม workspace ทำให้แต่ละโปรเจกต์มี history ของตัวเอง |
 | ⚡ | **OmniRoute Ready** | ใช้ base URL + API key + model route เช่น `auto/best-coding` |
@@ -187,6 +190,30 @@ Model    : auto/best-coding
 
 📘 แผนการทำ OmniRoute ให้เป็น first-class integration และ UX แบบ Codex-style อยู่ที่ **[docs/CODEX-OMNIROUTE.md](docs/CODEX-OMNIROUTE.md)**
 
+### Claude Code ผ่าน OmniRoute — เฉพาะโปรเจกต์ที่เปิดใน Alisa
+
+Settings → **Claude Code** เปิด routing ทีละโปรเจกต์: Claude Code ที่ Alisa เปิดให้โปรเจกต์นั้น
+(CLI agent, terminal ในแอป, ปุ่ม *Open Claude Code*) จะคุยกับ OmniRoute หรือ provider
+OpenAI-compatible ตัวใดก็ได้ ผ่าน bridge ใน Rust ที่แปลง Anthropic ⇄ OpenAI ให้
+API key ของ provider ไม่ออกจากแอป และ **ไม่มีการแก้ `~/.claude` หรือ shell profile** —
+`claude` ที่เปิดจากที่อื่นใช้บัญชี Anthropic ตามปกติ
+
+### Skills & plugins — ติดตั้งอัตโนมัติ เฉพาะโปรเจกต์
+
+Settings → **Skills & plugins** ดู stack ของโปรเจกต์ (เช่น React, Rust, Python, MCP)
+แล้วแนะนำ plugin/skill จาก Anthropic ที่ pin commit ไว้ กด **Set up N suggested** เพื่อติดตั้งและเปิด
+ทุกตัวที่เป็นคำสั่งล้วน หรือวาง `owner/repo`, URL GitHub หรือ path โฟลเดอร์เพื่อติดตั้งเอง
+Claude Code ที่ Alisa เปิดให้โปรเจกต์นั้นจะโหลดด้วย `--plugin-dir` และ agent ของ Alisa ใช้ skill ได้
+ไม่มีการเขียน `~/.claude` — plugin ที่มี hooks หรือ MCP/LSP server ต้องกดยืนยันหลังดูคำสั่งที่จะรัน
+
+### Runtime: Docker / Podman / WSL
+
+Settings → **Runtime** เลือกให้โปรเจกต์รันใน sandbox container (mount ที่ `/workspace`,
+ปิด network หรือจำกัด memory/CPU ได้) หรือใน WSL 2 แล้วเปิด shell ได้จากแท็บ **sandbox**
+ของ terminal หรือให้คำสั่งของ agent รันในนั้นด้วย VM ระยะไกลใช้แท็บ SSH เดิม
+
+📘 สถาปัตยกรรม Rust core และแผนย้ายไป Rust: **[docs/RUST-MIGRATION.md](docs/RUST-MIGRATION.md)**
+
 ---
 
 ## 🧠 Agent ปัจจุบันทำงานอย่างไร
@@ -237,7 +264,7 @@ Command-style actions ที่มีใน UI เช่น:
 /clear      ล้าง terminal logs
 ```
 
-Integrated terminal ใช้ `Ctrl/Cmd + grave` หรือปุ่ม Terminal ด้านบน แอปเปิด local shell ที่ active workspace เป็นค่าเริ่มต้น ส่วน SSH ใช้ `ssh` ที่ติดตั้งในเครื่องและรับ password/host-key prompt ภายใน terminal โดยไม่เขียน credential ลง config. Session จะปิดเมื่อ backend disconnect หรือไม่มี activity ตาม timeout เพื่อไม่ทิ้ง process ค้าง.
+Integrated terminal ใช้ `Ctrl/Cmd + grave` หรือปุ่ม Terminal ด้านบน แอปเปิด local shell ที่ active workspace เป็นค่าเริ่มต้น (Windows ใช้ PowerShell เพื่อให้พิมพ์ภาษาไทยได้ถูกต้อง) ส่วน SSH ใช้ `ssh` ที่ติดตั้งในเครื่องและรับ password/host-key prompt ภายใน terminal โดยไม่เขียน credential ลง config. Shell อยู่ใน Rust core จึงไม่ปิดเมื่อ backend restart และ reload หน้าต่างแล้วยังกลับมาพร้อม output เดิม; session จะปิดเมื่อปิดแอปหรือไม่มี activity 30 นาที (แท็บใน worktree ไม่ปิดเอง). Ctrl+C ส่งให้โปรแกรมที่รันอยู่ ถ้าเลือกข้อความไว้จะเป็นการ copy. Terminal เป็น PTY จริงที่แสดงด้วย xterm.js จึงใช้ vim หรือ `claude` แบบ interactive ในแอปได้; ใน worktree กด **New** เพื่อเปิด agent tab (Claude Code, Codex, OpenCode ฯลฯ ที่อยู่บน PATH) และกดปุ่ม split เพื่อดูสองแท็บเคียงกัน.
 
 V2 bundle มี `mcp` และ `computer-use` เป็น built-in instruction skills ตั้งแต่ติดตั้ง แอปตรวจไฟล์ MCP ที่พบบนเครื่องและ input bridge ที่มีอยู่ใน Settings เท่านั้น; การ launch MCP server หรือ desktop action ต้องถูกเรียกผ่านระบบที่ผู้ใช้อนุมัติ ไม่รันเบื้องหลังเอง.
 
@@ -336,45 +363,16 @@ OMNIROUTE_BASE_URL=http://127.0.0.1:10009/v1
 
 Output อยู่ใน `src-tauri/target/release/bundle/`
 
-### Native release matrix
+### Release 2.2.3
 
-ทุก tag รูปแบบ `v*` จะ build และ publish installer แยกตาม OS ใน GitHub Release เดียวกัน:
+ดาวน์โหลด [Windows x64 และ macOS Intel](https://github.com/KCCHDEV/project-alisa-studio/releases/tag/v2.2.3) พร้อม SHA256SUMS.txt รุ่นที่ยังไม่มีตัวอัปเดตต้องติดตั้ง 2.2.3 เองหนึ่งครั้ง
 
-| OS | CI runner | ไฟล์ที่ได้ | ใช้ติดตั้งแบบไหน |
-| --- | --- | --- | --- |
-| Linux x64 | `ubuntu-latest` | `.deb`, `.AppImage` | `.deb` สำหรับ Debian/Ubuntu หรือ `.AppImage` แบบ portable; CI ใช้ `NO_STRIP=true` |
-| Windows x64 | `windows-latest` | `.exe` (NSIS), `.msi` | `.exe` ติดตั้งง่าย หรือ `.msi` สำหรับ managed deployment |
-| macOS | `macos-latest` | `.dmg` | เปิด disk image แล้วลากแอปเข้า Applications |
+- **Windows x64** ใช้ไฟล์ EXE และตรวจอัปเดตได้จาก Help → Check for updates
+- **macOS Intel** เปิด DMG แล้วลากแอปเข้า Applications รุ่นนี้ยังไม่มีลายเซ็น Apple หรือ notarization และต้องอัปเดตด้วยตนเอง
 
-Windows และ macOS เป็น unsigned build จนกว่าจะตั้งค่า code-signing certificate และ Apple signing/notarization credentials. รายละเอียดขั้นตอน, architecture, dependency ของ Linux และวิธีแก้ Gatekeeper/SmartScreen อยู่ที่ [docs/RELEASE.md](docs/RELEASE.md)
+### CI / Release
 
-ขอบเขตของ release ปัจจุบันคือ desktop OS หลัก 3 กลุ่ม: Linux x64, Windows x64 และ macOS ตาม architecture ของ runner; ไม่รวม Android, iOS หรือ web/standalone browser
-
-Automatic in-app updates are not configured in this build; use the published release artifacts manually.
-
-Release ล่าสุดอยู่ที่ [GitHub Releases](https://github.com/KCCHDEV/project-alisa-studio/releases). `v2.0.0` เป็น release ก่อน cross-platform matrix; tag ถัดไปจะใช้ workflow ใหม่นี้เพื่อแนบ Linux, Windows และ macOS ใน release เดียวกัน.
-
----
-
-## ✅ CI / Release
-
-```text
-Pull Request
-   └─ Verify build
-
-Push main
-   ├─ Verify build
-   ├─ Package Linux (`.deb` + `.AppImage`)
-   ├─ Package Windows (`.exe` + `.msi`)
-   └─ Package macOS (`.dmg`)
-
-Tag v*
-   ├─ Verify build
-   ├─ Build all three platform packages
-   └─ Publish one GitHub Release with every installer
-```
-
-CI ใช้ permission แบบ read-only เป็นค่าเริ่มต้น, package job แยก runner ต่อ OS, และให้ `contents: write` เฉพาะ release job. ถ้า runner ใด build ไม่ผ่าน release จะไม่ถูก publish แบบขาด installer เพื่อไม่ให้ผู้ใช้คิดว่ารองรับทุก OS ทั้งที่ artifact ไม่ครบ
+Pull requests run verification. The main branch and manual builds can package Windows, Linux and both Mac architectures. Automated tag releases require signed packages for every target. See the [release guide](docs/RELEASE.md), [update signing guide](docs/UPDATES.md) and [changelog](CHANGELOG.md).
 
 ---
 
@@ -415,8 +413,8 @@ V2 ที่ใช้งานได้แล้ว:
 งานถัดไปที่ตั้งใจทำต่อ:
 
 - diagnostics, search/replace และ extension-like editor integrations;
-- mobile companion และ notification เมื่อ agent ทำงานเสร็จ;
-- local usage telemetry และ PTY เต็มรูปแบบสำหรับ interactive TUI ของ external CLI.
+- mobile companion และ push notification ไปมือถือ (ตอนนี้แจ้งเตือนในแอปและกระพริบ taskbar);
+- local usage telemetry.
 
 รายละเอียด engineering roadmap: **[docs/CODEX-OMNIROUTE.md](docs/CODEX-OMNIROUTE.md)**
 และ **[docs/AGENT-ORCHESTRATOR.md](docs/AGENT-ORCHESTRATOR.md)**
@@ -429,7 +427,7 @@ Project Alisa Studio ตอนนี้เป็น **local development applicat
 
 - อย่า expose backend port `3101` ไปยัง network ที่ไม่ไว้ใจ;
 - terminal tools และ integrated local shell ใช้สิทธิ์ของ OS user ที่เปิดแอป; SSH ใช้ host keys/config ของ `ssh` ในเครื่อง;
-- integrated terminal จำกัด local starting directory ให้อยู่ใน active workspace แต่ shell สามารถ `cd` ต่อไปตามสิทธิ์ของ OS ได้;
+- integrated terminal จำกัด local starting directory ให้อยู่ใน active workspace หรือ git worktree ของมัน แต่ shell สามารถ `cd` ต่อไปตามสิทธิ์ของ OS ได้;
 - file endpoints ควรอยู่ภายใน active workspace;
 - rollback ไม่สามารถย้อนผลกระทบทุกอย่างจาก arbitrary terminal commands;
 - current security checks เป็น defensive helpers ไม่ใช่ complete sandbox;

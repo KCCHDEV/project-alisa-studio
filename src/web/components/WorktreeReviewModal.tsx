@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, GitMerge, Loader2, MessageSquarePlus, Trash2, X } from 'lucide-react';
-import type { ChangedFileDiff, DiffAnnotation, WorktreeRecord } from '../orchestrator-types';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { AlertTriangle, ArrowDownToLine, CheckCircle2, GitMerge, Loader2, MessageSquarePlus, Trash2, Undo2, X } from 'lucide-react';
+import { conflictPrompt, MERGE_STRATEGY_LABELS, type ChangedFileDiff, type DiffAnnotation, type MergePreview, type MergeStrategy, type WorktreeRecord } from '../orchestrator-types';
 import { API_BASE } from './WorktreeTile.tsx';
 
 type DiffLine = { kind: 'add' | 'del' | 'ctx' | 'hunk' | 'meta'; text: string; line?: number };
@@ -52,10 +52,13 @@ interface ReviewModalProps {
   onClose: () => void;
   onMerged: () => void;
   onSendNotes: (record: WorktreeRecord, prompt: string) => void;
+  /** Coding agents running in this worktree's terminals (Claude Code, Codex…). */
+  terminalAgents?: Array<{ id: string; label: string }>;
+  onSendNotesToTerminal?: (sessionId: string, prompt: string) => void;
 }
 
 export function WorktreeReviewModal(props: ReviewModalProps) {
-  const { record, sessionId, onClose, onMerged, onSendNotes } = props;
+  const { record, sessionId, onClose, onMerged, onSendNotes, terminalAgents = [], onSendNotesToTerminal } = props;
   const [files, setFiles] = useState<ChangedFileDiff[]>([]);
   const [annotations, setAnnotations] = useState<DiffAnnotation[]>([]);
   const [selected, setSelected] = useState<string>('');
@@ -64,6 +67,11 @@ export function WorktreeReviewModal(props: ReviewModalProps) {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [commitMessage, setCommitMessage] = useState(`wip: ${record.title}`);
+  const [preview, setPreview] = useState<MergePreview | null>(null);
+  const [strategy, setStrategy] = useState<MergeStrategy>(() => {
+    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('alisa.mergeStrategy') : null;
+    return saved === 'squash' || saved === 'rebase' ? saved : 'merge';
+  });
   const [draft, setDraft] = useState<{ file: string; line: number } | null>(null);
   const [draftText, setDraftText] = useState('');
   const draftRef = useRef<HTMLTextAreaElement | null>(null);
@@ -71,10 +79,13 @@ export function WorktreeReviewModal(props: ReviewModalProps) {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [diffResponse, annotationResponse] = await Promise.all([
+      const [diffResponse, annotationResponse, previewResponse] = await Promise.all([
         fetch(`${API_BASE}/api/worktrees/diff?id=${encodeURIComponent(record.id)}`, { headers: { Origin: window.location.origin } }),
         fetch(`${API_BASE}/api/worktrees/annotations?id=${encodeURIComponent(record.id)}`, { headers: { Origin: window.location.origin } }),
+        fetch(`${API_BASE}/api/worktrees/merge-preview?id=${encodeURIComponent(record.id)}`, { headers: { Origin: window.location.origin } }),
       ]);
+      const previewPayload = await previewResponse.json().catch(() => null) as any;
+      setPreview(previewResponse.ok && previewPayload ? previewPayload as MergePreview : null);
       const diffPayload = await diffResponse.json() as any;
       if (!diffResponse.ok) throw new Error(diffPayload?.error || 'Unable to load the diff');
       const annotationPayload = await annotationResponse.json() as any;
@@ -179,11 +190,12 @@ export function WorktreeReviewModal(props: ReviewModalProps) {
   const merge = useCallback(async () => {
     setBusy(true);
     setError('');
+    setNotice('');
     try {
-      const result = await post('/api/worktrees/merge', { id: record.id });
-      if (result.conflicted) setError(`Merge produced conflicts in ${record.branch}. Resolve them in the main workspace.`);
-      else if (result.alreadyUpToDate) setNotice('Already up to date');
-      else setNotice('Merged into the main workspace');
+      const result = await post('/api/worktrees/merge', { id: record.id, strategy });
+      if (result.conflicted) setError(result.message || `Merging ${record.branch} would conflict; the main workspace was not changed.`);
+      else if (result.alreadyUpToDate) setNotice(result.message || 'Already up to date');
+      else setNotice(`${MERGE_STRATEGY_LABELS[strategy].label}: ${result.message || 'merged into the main workspace'}`);
       onMerged();
       await load();
     } catch (err) {
@@ -191,26 +203,69 @@ export function WorktreeReviewModal(props: ReviewModalProps) {
     } finally {
       setBusy(false);
     }
-  }, [post, record.id, record.branch, onMerged, load]);
+  }, [post, record.id, record.branch, strategy, onMerged, load]);
 
-  const sendNotes = useCallback(async () => {
+  const chooseStrategy = useCallback((next: MergeStrategy) => {
+    setStrategy(next);
+    try { localStorage.setItem('alisa.mergeStrategy', next); } catch { /* storage may be unavailable */ }
+  }, []);
+
+  /** Bring main's new commits into the worktree, or abort an update that stopped at conflicts. */
+  const update = useCallback(async (abort = false) => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const result = await post('/api/worktrees/update', { id: record.id, abort });
+      if (result.conflicted) setError(result.message);
+      else setNotice(result.message || (abort ? 'Update aborted' : 'Updated from main'));
+      onMerged();
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update the worktree');
+    } finally {
+      setBusy(false);
+    }
+  }, [post, record.id, onMerged, load]);
+
+  const sendConflicts = useCallback((terminalSession?: string) => {
+    if (!preview) return;
+    const prompt = conflictPrompt(preview.target, preview.merging ? preview.unresolved : preview.conflicts);
+    if (terminalSession && onSendNotesToTerminal) onSendNotesToTerminal(terminalSession, prompt);
+    else onSendNotes(record, prompt);
+  }, [preview, record, onSendNotes, onSendNotesToTerminal]);
+
+  const mergeBlocked = !preview ? '' : preview.merging
+    ? 'Finish or abort the update from main first'
+    : !preview.mainClean
+      ? 'The main workspace has uncommitted changes'
+      : preview.alreadyMerged
+        ? 'Main already has every commit of this branch'
+        : !preview.clean
+          ? 'This branch conflicts with main'
+          : strategy === 'rebase' && !preview.worktreeClean
+            ? 'Commit or discard the worktree\'s changes before rebasing'
+            : '';
+
+  const sendNotes = useCallback(async (terminalSession?: string) => {
     setBusy(true);
     try {
       const response = await fetch(`${API_BASE}/api/worktrees/annotations?id=${encodeURIComponent(record.id)}`, { headers: { Origin: window.location.origin } });
       const payload = await response.json() as { prompt?: string };
       if (!payload.prompt) throw new Error('There are no open notes to send');
-      onSendNotes(record, payload.prompt);
+      if (terminalSession && onSendNotesToTerminal) onSendNotesToTerminal(terminalSession, payload.prompt);
+      else onSendNotes(record, payload.prompt);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send notes');
     } finally {
       setBusy(false);
     }
-  }, [record, onSendNotes]);
+  }, [record, onSendNotes, onSendNotesToTerminal]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
       <div className="flex h-[min(88vh,900px)] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0f131b] shadow-2xl">
-        <header className="flex shrink-0 items-center gap-2 border-b border-white/[0.08] px-4 py-3">
+        <header className="flex shrink-0 items-center gap-2 border-b border-white/[0.08] px-4 py-3" data-studio-art="archive">
           <div className="min-w-0 flex-1">
             <h2 className="truncate text-sm font-semibold text-slate-100">{record.title}</h2>
             <p className="truncate text-[11px] text-slate-500">{record.branch} · base {record.baseRef} · {files.length} file{files.length === 1 ? '' : 's'} changed · {openNotes.length} open note{openNotes.length === 1 ? '' : 's'}</p>
@@ -299,6 +354,16 @@ export function WorktreeReviewModal(props: ReviewModalProps) {
           </section>
         </div>
 
+        {preview && <MergeStatus
+          preview={preview}
+          busy={busy}
+          dirtyFiles={files.length > 0 && !preview.worktreeClean}
+          agents={terminalAgents}
+          onUpdate={() => void update(false)}
+          onAbort={() => void update(true)}
+          onSendConflicts={sendConflicts}
+        />}
+
         <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-white/[0.08] px-4 py-3">
           <input
             value={commitMessage}
@@ -312,12 +377,101 @@ export function WorktreeReviewModal(props: ReviewModalProps) {
           <button type="button" disabled={busy || !openNotes.length} onClick={() => void sendNotes()} className="flex items-center gap-1 rounded-lg border border-amber-300/25 bg-amber-300/10 px-2.5 py-1.5 text-[11px] text-amber-200 hover:bg-amber-300/20 disabled:opacity-40">
             <MessageSquarePlus className="h-3 w-3" /> Send {openNotes.length} note{openNotes.length === 1 ? '' : 's'} to agent
           </button>
-          <button type="button" disabled={busy} onClick={() => void merge()} className="flex items-center gap-1 rounded-lg bg-emerald-300/80 px-2.5 py-1.5 text-[11px] font-semibold text-[#171923] hover:bg-emerald-300 disabled:opacity-40">
-            <GitMerge className="h-3 w-3" /> Merge into main
-          </button>
+          {terminalAgents.map(agent => (
+            <button key={agent.id} type="button" disabled={busy || !openNotes.length} onClick={() => void sendNotes(agent.id)} className="flex items-center gap-1 rounded-lg border border-pink-300/25 bg-pink-300/10 px-2.5 py-1.5 text-[11px] text-pink-200 hover:bg-pink-300/20 disabled:opacity-40" title={`Paste the open notes into ${agent.label}, running in this worktree's terminal`}>
+              <MessageSquarePlus className="h-3 w-3" /> to {agent.label} terminal
+            </button>
+          ))}
+          <div className="flex items-center overflow-hidden rounded-lg border border-emerald-300/40">
+            <select
+              aria-label="How to merge"
+              value={strategy}
+              disabled={busy}
+              onChange={event => chooseStrategy(event.target.value as MergeStrategy)}
+              title={MERGE_STRATEGY_LABELS[strategy].hint}
+              className="h-full bg-[#141a23] px-1.5 py-1.5 text-[11px] text-emerald-100 outline-none"
+            >
+              {(Object.keys(MERGE_STRATEGY_LABELS) as MergeStrategy[]).map(key => (
+                <option key={key} value={key} title={MERGE_STRATEGY_LABELS[key].hint}>{MERGE_STRATEGY_LABELS[key].label}</option>
+              ))}
+            </select>
+            <button type="button" disabled={busy || Boolean(mergeBlocked)} onClick={() => void merge()} title={mergeBlocked || MERGE_STRATEGY_LABELS[strategy].hint} className="flex items-center gap-1 bg-emerald-300/80 px-2.5 py-1.5 text-[11px] font-semibold text-[#171923] hover:bg-emerald-300 disabled:opacity-40">
+              <GitMerge className="h-3 w-3" /> Merge into {preview?.target ?? 'main'}
+            </button>
+          </div>
           <span className="ml-auto text-[10px] text-slate-600">session {sessionId.slice(0, 8)}</span>
         </footer>
       </div>
+    </div>
+  );
+}
+/** One line above the footer: will this merge cleanly, and what to do when it won't. */
+function MergeStatus(props: {
+  preview: MergePreview;
+  busy: boolean;
+  dirtyFiles: boolean;
+  agents: Array<{ id: string; label: string }>;
+  onUpdate: () => void;
+  onAbort: () => void;
+  onSendConflicts: (terminalSession?: string) => void;
+}) {
+  const { preview, busy, dirtyFiles, agents, onUpdate, onAbort, onSendConflicts } = props;
+  const target = preview.target ?? 'main';
+  const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
+  const sendButtons = (
+    <>
+      {agents.map(agent => (
+        <button key={agent.id} type="button" disabled={busy} onClick={() => onSendConflicts(agent.id)} className="rounded-md border border-pink-300/25 bg-pink-300/10 px-2 py-0.5 text-pink-200 hover:bg-pink-300/20 disabled:opacity-40" title={`Paste a "resolve these conflicts" request into ${agent.label}`}>
+          Ask {agent.label} to resolve
+        </button>
+      ))}
+      {!agents.length && (
+        <button type="button" disabled={busy} onClick={() => onSendConflicts()} className="rounded-md border border-pink-300/25 bg-pink-300/10 px-2 py-0.5 text-pink-200 hover:bg-pink-300/20 disabled:opacity-40">
+          Ask the agent to resolve
+        </button>
+      )}
+    </>
+  );
+
+  let tone = 'border-emerald-300/20 bg-emerald-300/[0.07] text-emerald-200';
+  let body: ReactNode;
+  if (preview.merging) {
+    tone = 'border-amber-300/25 bg-amber-300/[0.08] text-amber-100';
+    body = (
+      <>
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+        <span className="min-w-0 flex-1">The update from {target} stopped at conflicts in this worktree. Resolve the markers and commit, or abort the update.</span>
+        {sendButtons}
+        <button type="button" disabled={busy} onClick={onAbort} className="flex items-center gap-1 rounded-md border border-white/15 px-2 py-0.5 text-slate-200 hover:bg-white/[0.08] disabled:opacity-40"><Undo2 className="h-3 w-3" /> Abort update</button>
+      </>
+    );
+  } else if (!preview.clean) {
+    tone = 'border-amber-300/25 bg-amber-300/[0.08] text-amber-100';
+    body = (
+      <>
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+        <span className="min-w-0 flex-1 truncate" title={preview.conflicts.join('\n')}>Conflicts with {target} in {preview.conflicts.slice(0, 3).join(', ')}{preview.conflicts.length > 3 ? ` +${preview.conflicts.length - 3}` : ''}. Update from {target} to resolve them here.</span>
+        <button type="button" disabled={busy || dirtyFiles} onClick={onUpdate} title={dirtyFiles ? 'Commit the worktree first' : `Merge ${target} into this worktree`} className="flex items-center gap-1 rounded-md border border-white/15 px-2 py-0.5 text-slate-100 hover:bg-white/[0.08] disabled:opacity-40"><ArrowDownToLine className="h-3 w-3" /> Update from {target}</button>
+      </>
+    );
+  } else if (preview.alreadyMerged) {
+    tone = 'border-white/[0.08] bg-white/[0.03] text-slate-400';
+    body = <><CheckCircle2 className="h-3.5 w-3.5 shrink-0" /><span className="min-w-0 flex-1">{dirtyFiles ? `Nothing committed to merge yet: commit the changes first.` : `${target} already has every commit of this branch.`}</span></>;
+  } else {
+    body = (
+      <>
+        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+        <span className="min-w-0 flex-1">Merges cleanly into {target}: {plural(preview.ahead, 'commit')}{preview.behind ? ` · ${target} has ${plural(preview.behind, 'newer commit')}` : ''}{dirtyFiles ? ' · uncommitted changes are not included' : ''}.</span>
+        {preview.behind > 0 && (
+          <button type="button" disabled={busy || dirtyFiles} onClick={onUpdate} title={dirtyFiles ? 'Commit the worktree first' : `Merge ${target} into this worktree first`} className="flex items-center gap-1 rounded-md border border-white/15 px-2 py-0.5 text-slate-100 hover:bg-white/[0.08] disabled:opacity-40"><ArrowDownToLine className="h-3 w-3" /> Update from {target}</button>
+        )}
+      </>
+    );
+  }
+  return (
+    <div className={`flex shrink-0 flex-wrap items-center gap-2 border-t px-4 py-2 text-[11px] ${tone}`} data-merge-status={preview.merging ? 'merging' : !preview.clean ? 'conflicts' : preview.alreadyMerged ? 'merged' : 'clean'}>
+      {body}
+      {!preview.mainClean && <span className="w-full text-[10px] text-rose-200">The main workspace has uncommitted changes, so merging is blocked until they are committed or discarded.</span>}
     </div>
   );
 }

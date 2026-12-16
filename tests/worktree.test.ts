@@ -1,6 +1,6 @@
 import { test, expect } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { realpathSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import {
@@ -23,6 +23,9 @@ import {
   conflictedFiles,
   mergeBranch,
   abortMerge,
+  abortWorktreeUpdate,
+  previewMerge,
+  updateWorktreeFromBase,
 } from '../src/server/worktree-git.ts';
 
 function git(cwd: string, ...args: string[]) {
@@ -53,7 +56,7 @@ function makeRepo(parent: string): string {
  * metadata does not keep pointing at deleted directories.
  */
 function withRepo<T>(fn: (repo: string, runtime: string) => Promise<T> | T): Promise<T> {
-  const sandbox = mkdtempSync(join(tmpdir(), 'alisa-wt-'));
+  const sandbox = mkdtempSync(join(realpathSync(tmpdir()), 'alisa-wt-'));
   const repo = makeRepo(sandbox);
   const runtime = join(sandbox, 'runtime');
   mkdirSync(runtime, { recursive: true });
@@ -137,7 +140,7 @@ test('branch names follow git ref rules and reject injection-prone values', () =
 });
 
 test('resolveInsideRoot blocks traversal and symlink escapes but allows new paths', () => {
-  const root = mkdtempSync(join(tmpdir(), 'alisa-wt-root-'));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'alisa-wt-root-'));
   try {
     expect(resolveInsideRoot(root, 'child/leaf')).toBe(resolve(root, 'child/leaf'));
     expect(resolveInsideRoot(root, resolve(root, 'explicit'))).toBe(resolve(root, 'explicit'));
@@ -162,7 +165,7 @@ test('worktree root must live outside the repository', () => {
 
 test('registry reports when a workspace is not a git repository', async () => {
   await withRepo(async (_repo, runtime) => {
-    const plain = mkdtempSync(join(tmpdir(), 'alisa-wt-plain-'));
+    const plain = mkdtempSync(join(realpathSync(tmpdir()), 'alisa-wt-plain-'));
     try {
       const registry = new WorktreeRegistry({ runtimeDir: runtime });
       const info = await registry.repoInfo(plain);
@@ -264,26 +267,152 @@ test('merge brings a worktree branch back and refuses to run over uncommitted wo
   });
 });
 
-test('a conflicting merge is reported instead of throwing, and can be aborted', async () => {
+/** A worktree whose commit edits the same line as a newer commit on main. */
+async function conflictingWorktree(repo: string, runtime: string) {
+  const registry = new WorktreeRegistry({ runtimeDir: runtime });
+  const record = await registry.create({ workspace: repo, title: 'Conflicting' });
+  writeFileSync(join(repo, 'src', 'index.ts'), 'export const value = "main";\n');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-m', 'main change');
+  writeFileSync(join(record.path, 'src', 'index.ts'), 'export const value = "worktree";\n');
+  await commitWorktree({ worktreePath: record.path, message: 'worktree change' });
+  return { registry, record };
+}
+
+test('a conflicting merge is refused up front and never leaves the main workspace half merged', async () => {
   await withRepo(async (repo, runtime) => {
-    const registry = new WorktreeRegistry({ runtimeDir: runtime });
-    const record = await registry.create({ workspace: repo, title: 'Conflicting' });
+    const { record } = await conflictingWorktree(repo, runtime);
+    const head = git(repo, 'rev-parse', 'HEAD').trim();
 
-    writeFileSync(join(repo, 'src', 'index.ts'), 'export const value = "main";\n');
-    git(repo, 'add', '-A');
-    git(repo, 'commit', '-m', 'main change');
+    const preview = await previewMerge({ repoRoot: repo, mainWorktreePath: repo, branch: record.branch });
+    expect(preview).toMatchObject({ target: 'main', clean: false, alreadyMerged: false, ahead: 1, behind: 1 });
+    expect(preview.conflicts).toEqual(['src/index.ts']);
 
-    writeFileSync(join(record.path, 'src', 'index.ts'), 'export const value = "worktree";\n');
-    await commitWorktree({ worktreePath: record.path, message: 'worktree change' });
-
-    const result = await mergeBranch({ repoRoot: repo, mainWorktreePath: repo, branch: record.branch });
-    expect(result.conflicted).toBe(true);
+    for (const strategy of ['merge', 'squash', 'rebase'] as const) {
+      const result = await mergeBranch({ repoRoot: repo, mainWorktreePath: repo, branch: record.branch, strategy, worktreePath: record.path });
+      expect(result).toMatchObject({ merged: false, conflicted: true, conflicts: ['src/index.ts'] });
+      expect(result.message).toContain('was not changed');
+      expect(git(repo, 'status', '--porcelain').trim()).toBe('');
+      expect(git(repo, 'rev-parse', 'HEAD').trim()).toBe(head);
+      expect(await conflictedFiles(repo)).toEqual([]);
+    }
+    // The old escape hatch still works on a merge someone started by hand.
+    try { git(repo, 'merge', record.branch); } catch { /* conflicts */ }
     expect(await conflictedFiles(repo)).toContain('src/index.ts');
-
     await abortMerge(repo);
     expect(git(repo, 'status', '--porcelain').trim()).toBe('');
   });
+}, 30_000);
+
+test('the merge preview reports clean and already merged branches', async () => {
+  await withRepo(async (repo, runtime) => {
+    const registry = new WorktreeRegistry({ runtimeDir: runtime });
+    const record = await registry.create({ workspace: repo, title: 'Preview' });
+    expect(await previewMerge({ repoRoot: repo, mainWorktreePath: repo, branch: record.branch })).toMatchObject({ clean: true, alreadyMerged: true, ahead: 0 });
+
+    writeFileSync(join(record.path, 'notes.md'), 'new file\n');
+    await commitWorktree({ worktreePath: record.path, message: 'notes' });
+    expect(await previewMerge({ repoRoot: repo, mainWorktreePath: repo, branch: record.branch })).toMatchObject({ clean: true, alreadyMerged: false, ahead: 1, behind: 0, conflicts: [] });
+  });
 });
+
+test('squash lands the whole branch as one commit on main', async () => {
+  await withRepo(async (repo, runtime) => {
+    const registry = new WorktreeRegistry({ runtimeDir: runtime });
+    const record = await registry.create({ workspace: repo, title: 'Squashed' });
+    writeFileSync(join(record.path, 'a.txt'), 'one\n');
+    await commitWorktree({ worktreePath: record.path, message: 'first' });
+    writeFileSync(join(record.path, 'b.txt'), 'two\n');
+    await commitWorktree({ worktreePath: record.path, message: 'second' });
+    const before = Number(git(repo, 'rev-list', '--count', 'HEAD').trim());
+
+    const result = await mergeBranch({ repoRoot: repo, mainWorktreePath: repo, branch: record.branch, strategy: 'squash', message: 'Add a and b' });
+    expect(result).toMatchObject({ merged: true, conflicted: false, strategy: 'squash' });
+    expect(Number(git(repo, 'rev-list', '--count', 'HEAD').trim())).toBe(before + 1);
+    expect(git(repo, 'log', '-1', '--format=%s').trim()).toBe('Add a and b');
+    expect(git(repo, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ')).toHaveLength(2);
+    expect(existsSync(join(repo, 'a.txt')) && existsSync(join(repo, 'b.txt'))).toBe(true);
+    expect(git(repo, 'status', '--porcelain').trim()).toBe('');
+
+    // Squashing the same changes again finds nothing new.
+    const again = await mergeBranch({ repoRoot: repo, mainWorktreePath: repo, branch: record.branch, strategy: 'squash' });
+    expect(again).toMatchObject({ merged: false, alreadyUpToDate: true });
+    expect(git(repo, 'status', '--porcelain').trim()).toBe('');
+
+    // The squashed branch is not an ancestor of main, but removal still deletes it.
+    const removed = await registry.remove({ workspace: repo, id: record.id, deleteBranch: true });
+    expect(removed.branchDeleted).toBe(true);
+  });
+}, 30_000);
+
+test('rebase replays the branch on top of main and fast-forwards main', async () => {
+  await withRepo(async (repo, runtime) => {
+    const registry = new WorktreeRegistry({ runtimeDir: runtime });
+    const record = await registry.create({ workspace: repo, title: 'Rebased' });
+    writeFileSync(join(record.path, 'feature.txt'), 'feature\n');
+    await commitWorktree({ worktreePath: record.path, message: 'feature' });
+    writeFileSync(join(repo, 'README.md'), '# main moved on\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-m', 'main moves');
+
+    writeFileSync(join(record.path, 'scratch.txt'), 'uncommitted\n');
+    await expect(mergeBranch({ repoRoot: repo, mainWorktreePath: repo, branch: record.branch, strategy: 'rebase', worktreePath: record.path }))
+      .rejects.toThrow(/before rebasing/);
+    rmSync(join(record.path, 'scratch.txt'));
+
+    const result = await mergeBranch({ repoRoot: repo, mainWorktreePath: repo, branch: record.branch, strategy: 'rebase', worktreePath: record.path });
+    expect(result).toMatchObject({ merged: true, strategy: 'rebase' });
+    // Linear history: no merge commit, and main now points at the branch tip.
+    expect(git(repo, 'rev-list', '--merges', '--count', 'HEAD').trim()).toBe('0');
+    expect(git(repo, 'rev-parse', 'HEAD').trim()).toBe(git(record.path, 'rev-parse', 'HEAD').trim());
+    expect(git(repo, 'log', '--format=%s', '-3').trim().split('\n')).toEqual(['feature', 'main moves', 'initial commit']);
+  });
+}, 30_000);
+
+test('updating a worktree from main brings new commits, and a conflict can be resolved or aborted there', async () => {
+  await withRepo(async (repo, runtime) => {
+    const registry = new WorktreeRegistry({ runtimeDir: runtime });
+    const record = await registry.create({ workspace: repo, title: 'Behind' });
+    writeFileSync(join(repo, 'docs.md'), 'from main\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-m', 'docs on main');
+    expect((await worktreeStatus(record.path, record.baseRef)).behind).toBe(1);
+
+    const updated = await updateWorktreeFromBase({ worktreePath: record.path, target: 'main' });
+    expect(updated).toMatchObject({ updated: true, conflicted: false });
+    expect(existsSync(join(record.path, 'docs.md'))).toBe(true);
+    expect(await updateWorktreeFromBase({ worktreePath: record.path, target: 'main' })).toMatchObject({ alreadyUpToDate: true });
+
+    // Now a real conflict on the same line.
+    writeFileSync(join(repo, 'src', 'index.ts'), 'export const value = "main";\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-m', 'main edit');
+    writeFileSync(join(record.path, 'src', 'index.ts'), 'export const value = "worktree";\n');
+    await expect(updateWorktreeFromBase({ worktreePath: record.path, target: 'main' })).rejects.toThrow(/Commit or discard/);
+    await commitWorktree({ worktreePath: record.path, message: 'worktree edit' });
+
+    const conflicted = await updateWorktreeFromBase({ worktreePath: record.path, target: 'main' });
+    expect(conflicted).toMatchObject({ conflicted: true, conflicts: ['src/index.ts'] });
+    expect((await worktreeStatus(record.path, record.baseRef)).merging).toBe(true);
+    await expect(updateWorktreeFromBase({ worktreePath: record.path, target: 'main' })).rejects.toThrow(/middle of a merge/);
+    // Main is untouched by a worktree's conflict.
+    expect(git(repo, 'status', '--porcelain').trim()).toBe('');
+
+    await abortWorktreeUpdate(record.path);
+    expect((await worktreeStatus(record.path, record.baseRef)).merging).toBe(false);
+    expect(git(record.path, 'status', '--porcelain').trim()).toBe('');
+    await expect(abortWorktreeUpdate(record.path)).rejects.toThrow(/no update to abort/);
+
+    // Resolving instead: update again, fix the file, commit; then the merge is clean.
+    await updateWorktreeFromBase({ worktreePath: record.path, target: 'main' });
+    writeFileSync(join(record.path, 'src', 'index.ts'), 'export const value = "both";\n');
+    await commitWorktree({ worktreePath: record.path, message: 'Resolve conflict with main' });
+    expect(await previewMerge({ repoRoot: repo, mainWorktreePath: repo, branch: record.branch })).toMatchObject({ clean: true, behind: 0 });
+    const merged = await mergeBranch({ repoRoot: repo, mainWorktreePath: repo, branch: record.branch });
+    expect(merged.merged).toBe(true);
+    expect(readMerged(repo)).toContain('"both"');
+  });
+}, 60_000);
 
 test('resolvePath rejects unknown ids and never trusts a caller supplied path', async () => {
   await withRepo(async (repo, runtime) => {
@@ -326,7 +455,34 @@ test('remove deletes the worktree, optionally its branch, and prunes metadata', 
     expect(removed.branchDeleted).toBe(true);
     expect(git(repo, 'branch', '--list', second.branch).trim()).toBe('');
   });
-});
+  // Two worktrees made and removed: about 5 s on Windows, like the tests above.
+}, 30_000);
+
+test('remove finishes a removal git gave up on half way, without following links out', async () => {
+  await withRepo(async (repo, runtime) => {
+    const registry = new WorktreeRegistry({ runtimeDir: runtime });
+    const record = await registry.create({ workspace: repo, title: 'Half removed' });
+    // Outside the worktree, reachable through a link inside it.
+    const outside = join(runtime, 'keep-me');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'precious.txt'), 'do not delete\n');
+    symlinkSync(outside, join(record.path, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+    writeFileSync(join(record.path, 'left-behind.txt'), 'a file git could not delete\n');
+    // What `git worktree remove --force` leaves when a program holds a file
+    // there on Windows: git forgets the worktree, the folder stays.
+    rmSync(join(repo, '.git', 'worktrees', record.path.split(/[\\/]/).at(-1)!), { recursive: true, force: true });
+    git(repo, 'worktree', 'prune');
+    expect((await registry.list(repo))[0].orphaned).toBe(true);
+    expect(existsSync(record.path)).toBe(true);
+
+    const result = await registry.remove({ workspace: repo, id: record.id, deleteBranch: true });
+    expect(result).toEqual({ removed: true, branchDeleted: true });
+    expect(existsSync(record.path)).toBe(false);
+    expect(existsSync(join(outside, 'precious.txt'))).toBe(true);
+    expect(await registry.list(repo)).toEqual([]);
+    expect(git(repo, 'branch', '--list', record.branch).trim()).toBe('');
+  });
+}, 30_000);
 
 test('reconcile drops records whose directories were deleted outside the app', async () => {
   await withRepo(async (repo, runtime) => {

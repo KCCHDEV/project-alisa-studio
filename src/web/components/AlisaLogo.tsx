@@ -19,7 +19,7 @@ export const AlisaLogo: React.FC<AlisaLogoProps> = ({
     <div className={`inline-flex items-center gap-2.5 select-none ${className}`}>
       {!imgError ? (
         <img
-          src="./avatar.png"
+          src="./art/avatar.png"
           alt="Project Alisa Studio"
           onError={() => setImgError(true)}
           className="shrink-0 rounded-xl object-cover border border-[#38bdf8]/40 shadow-[0_2px_10px_rgba(56,189,248,0.25)] transition hover:scale-105"

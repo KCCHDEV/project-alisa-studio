@@ -93,10 +93,24 @@ export interface ToolDefinition<TParams = any, TResult = any> {
   requiresApproval?: boolean;
 }
 
+/** A command to spawn instead of the host shell (sandbox container or WSL). */
+export interface CommandPlan {
+  command: string;
+  args: string[];
+  label: string;
+}
+
 export interface ExecutionContext {
   cwd: string;
   sessionId: string;
   env: Record<string, string>;
+  /**
+   * Set when the project runs agent commands in a Docker/Podman sandbox or WSL.
+   * Returns null for folders the runtime cannot see, which then run on the host.
+   */
+  execWrapper?: (command: string, hostDir: string) => CommandPlan | null;
+  /** Skill folders of plugins the project enabled in Alisa's plugin store. */
+  pluginSkills?: { plugin: string; dir: string }[];
   emitEvent: (event: AgentEvent) => void;
   signal?: AbortSignal;
   requestApproval?: (action: string, details: Record<string, any>) => Promise<boolean>;
@@ -124,7 +138,7 @@ export interface CoordinatorBridge {
   collectWorker(id: string): Promise<WorkerReport>;
   mergeWorker(request: MergeRequest): Promise<MergeReport>;
   removeWorker(id: string, deleteBranch: boolean): Promise<void>;
-  verify(request: VerifyRequest): Promise<VerifyReport>;
+  verify(request: VerifyRequest, signal?: AbortSignal): Promise<VerifyReport>;
   stopAll(): number;
 }
 
@@ -208,7 +222,7 @@ export type AgentEvent =
   | ({ type: 'token_stream'; delta: string } & AgentEventMeta)
   | ({ type: 'thought_stream'; delta: string } & AgentEventMeta)
   | ({ type: 'stream_reset' } & AgentEventMeta)
-  | ({ type: 'retry_attempt'; attempt: number; maxRetries: number; error: string; delayMs: number } & AgentEventMeta)
+  | ({ type: 'retry_attempt'; attempt: number; maxRetries: number; error: string; delayMs: number; model?: string; switchedTo?: string } & AgentEventMeta)
   | ({ type: 'context_usage'; usage: ContextUsage } & AgentEventMeta)
   | ({ type: 'plan_update'; items: PlanItem[] } & AgentEventMeta)
   | ({ type: 'goal_update'; goal?: Goal } & AgentEventMeta)

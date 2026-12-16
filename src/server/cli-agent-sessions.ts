@@ -5,6 +5,7 @@ import {
   resolveExecutable,
   type CliAgentDefinition,
 } from '../core/cli-agents.ts';
+import { applyEnvPatch, type EnvPatch } from './integrations.ts';
 
 export interface CliAgentCallbacks {
   onOutput: (chunk: string, stream: 'stdout' | 'stderr') => void;
@@ -22,6 +23,13 @@ export interface CliAgentRunOptions {
    * that nobody can answer.
    */
   yolo?: boolean;
+  /**
+   * Extra environment for this one process; `undefined` removes a variable. Used
+   * to route Claude Code through Alisa for the project it runs in.
+   */
+  envPatch?: EnvPatch | null;
+  /** Flags for this run only (Claude Code's `--plugin-dir` for the project's plugins). */
+  extraArgs?: string[];
   signal?: AbortSignal;
   callbacks: CliAgentCallbacks;
   /** Hard cap on the retained transcript so a chatty TUI cannot exhaust memory. */
@@ -69,14 +77,16 @@ export class CliAgentRunner {
 
   async run(options: CliAgentRunOptions): Promise<CliAgentResult> {
     const agent: CliAgentDefinition = requireCliAgent(options.agentId);
-    const executable = resolveExecutable(agent.command);
-    if (!executable) {
-      throw new Error(`${agent.label} is not installed or not on PATH. Install it and reopen the app.`);
-    }
+    // The request is checked before the machine, so a bad prompt gets the same
+    // answer whether or not the CLI happens to be installed.
     const prompt = options.prompt.trim();
     if (!prompt) throw new Error('Prompt is required');
     if (Buffer.byteLength(prompt, 'utf8') > MAX_PROMPT_BYTES) {
       throw new Error('Prompt is too large for a CLI agent');
+    }
+    const executable = resolveExecutable(agent.command);
+    if (!executable) {
+      throw new Error(`${agent.label} is not installed or not on PATH. Install it and reopen the app.`);
     }
     if (!options.signal?.aborted === false && options.signal?.aborted) throw new Error('Run was cancelled');
 
@@ -85,6 +95,7 @@ export class CliAgentRunner {
       cwd: options.cwd,
       model: options.model,
       yolo: options.yolo === true,
+      extraArgs: options.extraArgs,
     });
     const plan = buildSpawnPlan(invocation, executable);
     const startedAt = Date.now();
@@ -96,8 +107,10 @@ export class CliAgentRunner {
 
     const child = spawn(plan.command, plan.args, {
       cwd: options.cwd,
-      env: { ...process.env, ...agent.env },
+      env: applyEnvPatch({ ...process.env, ...agent.env }, options.envPatch),
       stdio: ['pipe', 'pipe', 'pipe'],
+      // Give each POSIX launcher its own process group so cancellation also stops its children.
+      detached: process.platform !== 'win32',
       windowsHide: true,
       // Required for the hand-quoted cmd.exe line; without it the runtime
       // re-escapes the quotes and cmd cannot resolve the shim.
@@ -163,7 +176,7 @@ export class CliAgentRunner {
     let count = 0;
     for (const child of this.processes.values()) {
       try {
-        child.kill('SIGTERM');
+        signalAgent(child, 'SIGTERM');
         count += 1;
       } catch {
         // Already gone.
@@ -174,12 +187,20 @@ export class CliAgentRunner {
   }
 }
 
+function signalAgent(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals) {
+  if (process.platform !== 'win32' && child.pid) {
+    process.kill(-child.pid, signal);
+  } else {
+    child.kill(signal);
+  }
+}
+
 function terminate(record: ActiveProcess, reason: string) {
   try { record.child.stdin.end(); } catch { /* Already closing. */ }
-  try { record.child.kill('SIGTERM'); } catch { /* Already gone. */ }
+  try { signalAgent(record.child, 'SIGTERM'); } catch { /* Already gone. */ }
   if (record.killTimer) clearTimeout(record.killTimer);
   record.killTimer = setTimeout(() => {
-    try { record.child.kill('SIGKILL'); } catch { /* Already gone. */ }
+    try { signalAgent(record.child, 'SIGKILL'); } catch { /* Already gone. */ }
   }, GRACEFUL_KILL_MS);
   record.killTimer.unref?.();
   void reason;

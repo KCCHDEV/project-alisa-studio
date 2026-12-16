@@ -180,6 +180,10 @@ describe('TaskSupervisor', () => {
       expect(assessment.pendingMilestones).toEqual(['Create frontend UI']);
       expect(assessment.nextDirective).toContain('👑 [Supervisor Directive - สั่งทำขั้นตอนถัดไป]');
       expect(assessment.nextDirective).toContain('Create frontend UI');
+      for (const status of ['paused', 'blocked', 'completed'] as const) {
+        const inactive = await supervisor.assessCompletion('Implement backend and frontend', messages, { ...goal, status });
+        expect(inactive.needsContinuation).toBe(false);
+      }
     });
 
     test('confirms completion when all conditions are satisfied', async () => {

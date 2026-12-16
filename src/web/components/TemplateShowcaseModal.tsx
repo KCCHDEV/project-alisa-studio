@@ -2,11 +2,6 @@ import React from 'react';
 import {
   Sparkles,
   X,
-  Rocket,
-  Gamepad2,
-  Bot,
-  Layout,
-  Puzzle,
   ArrowRight
 } from 'lucide-react';
 
@@ -33,7 +28,7 @@ const TEMPLATES: TemplateItem[] = [
     category: 'Full-Stack Web',
     description: 'React, Tailwind CSS, Lucide icons, responsive sidebar, stats widgets, and mock billing.',
     badge: 'Popular',
-    icon: <Rocket className="h-5 w-5 text-sky-400" />,
+    icon: <img src="./art/observatory.png" alt="" className="h-full w-full object-cover" />,
     prompt: 'Build a complete, stunning Modern SaaS Dashboard in React and Tailwind CSS with responsive sidebar, KPI analytics cards, interactive charts, and sleek dark mode aesthetics.',
   },
   {
@@ -42,7 +37,7 @@ const TEMPLATES: TemplateItem[] = [
     category: 'Creative / WebGL',
     description: 'Interactive 3D scene with lighting, keyboard controls, particle effects, and physics.',
     badge: 'Creative',
-    icon: <Gamepad2 className="h-5 w-5 text-purple-400" />,
+    icon: <img src="./art/archive.png" alt="" className="h-full w-full object-cover" />,
     prompt: 'Create a lightweight 3D interactive Three.js mini-game directly in this project with keyboard movement, obstacle dodging, sound effects, and score tracking.',
   },
   {
@@ -51,7 +46,7 @@ const TEMPLATES: TemplateItem[] = [
     category: 'Marketing / Design',
     description: 'Hero section with gradient mesh, features grid, pricing table, FAQ, and footer.',
     badge: 'High Impact',
-    icon: <Layout className="h-5 w-5 text-pink-400" />,
+    icon: <img src="./art/sunflower-hills.png" alt="" className="h-full w-full object-cover" />,
     prompt: 'Build a high-converting, ultra-modern landing page with animated hero section, glassmorphic feature cards, interactive pricing tiers, and FAQ accordion.',
   },
   {
@@ -60,7 +55,7 @@ const TEMPLATES: TemplateItem[] = [
     category: 'Automation / Backend',
     description: 'Node.js / Bun bot architecture with command handlers, LLM streaming, and state store.',
     badge: 'Automation',
-    icon: <Bot className="h-5 w-5 text-emerald-400" />,
+    icon: <img src="./art/workshop.png" alt="" className="h-full w-full object-cover" />,
     prompt: 'Scaffold an AI Assistant Bot in Bun / TypeScript with modular command routing, conversation memory, and integration with OpenAI / Claude APIs.',
   },
   {
@@ -69,7 +64,7 @@ const TEMPLATES: TemplateItem[] = [
     category: 'Browser Extension',
     description: 'Modern popup interface, background service worker, and content script injection.',
     badge: 'Utility',
-    icon: <Puzzle className="h-5 w-5 text-amber-400" />,
+    icon: <img src="./art/greenhouse.png" alt="" className="h-full w-full object-cover" />,
     prompt: 'Build a Chrome Extension (Manifest V3) with a beautiful dark-mode popup UI, tab scraper content script, and storage sync.',
   },
 ];
@@ -88,6 +83,7 @@ export const TemplateShowcaseModal: React.FC<TemplateShowcaseModalProps> = ({
     >
       <div
         className="relative flex w-full max-w-3xl flex-col rounded-3xl border border-white/10 bg-[#0b0e17] shadow-2xl overflow-hidden p-6 md:p-8"
+        data-studio-gallery
         onClick={e => e.stopPropagation()}
       >
         {/* Close button */}
@@ -124,6 +120,7 @@ export const TemplateShowcaseModal: React.FC<TemplateShowcaseModalProps> = ({
                 onClose();
               }}
               className="group relative flex flex-col justify-between rounded-2xl border border-white/[0.08] bg-white/[0.025] p-4 text-left transition hover:border-pink-500/30 hover:bg-white/[0.05] hover:scale-[1.02] shadow-sm hover:shadow-lg"
+              data-studio-template
             >
               <div>
                 <div className="flex items-center justify-between mb-3">
